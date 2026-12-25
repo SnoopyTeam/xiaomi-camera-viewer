@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.25)
 
 project(XiaomiViewer
     VERSION 0.7.13
-    DESCRIPTION "Native Windows viewer and controller for Xiaomi cameras"
+    DESCRIPTION "Xiaomi Viewer Dual ES R17"
     LANGUAGES CXX RC)
 
 if(NOT WIN32)
@@ -443,4 +443,20 @@ if(BUILD_TESTING)
         target_compile_options(locale_tests PRIVATE /W4 /permissive- /EHsc /utf-8)
     endif()
     add_test(NAME locale COMMAND locale_tests)
+
+    # Offline tests, independent of a Xiaomi account and of physical cameras.
+    function(xv_desktop_test name source)
+        add_executable(${name} tests/${source}.cpp)
+        target_include_directories(${name} PRIVATE src include "${GENERATED_DIR}")
+        target_link_libraries(${name} PRIVATE imgui nlohmann_json ffmpeg shell32)
+        if(MSVC)
+            target_compile_options(${name} PRIVATE /utf-8 /EHsc)
+        endif()
+        add_test(NAME ${name} COMMAND ${name})
+    endfunction()
+    xv_desktop_test(mosaic_tests MosaicTests)
+    xv_desktop_test(video_zoom_tests VideoZoomTests)
+    xv_desktop_test(panorama_tests CwPanoramaTests)
+    xv_desktop_test(live_render_tests LiveRenderTests)
+    xv_desktop_test(tray_tests TrayTests)
 endif()

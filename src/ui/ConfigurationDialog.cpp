@@ -106,7 +106,7 @@ void drawConfigurationDialog(App& app) {
         ImGui::SetNextItemWidth(240.0f);
         if (ImGui::BeginCombo("##windows-font", selectedFontLabel)) {
             ImGui::SetNextItemWidth(220.0f);
-            ImGui::InputTextWithHint("##font-search", i18n::chinese ? "搜尋字型" : "Search fonts",
+            ImGui::InputTextWithHint("##font-search", i18n::chinese ? "搜尋字型" : i18n::tr("Search fonts"),
                                      state.fontSearch.data(), state.fontSearch.size());
             const std::string_view filter(state.fontSearch.data());
             for (const WindowsFontOption& font : state.windowsFonts) {

@@ -1,10 +1,13 @@
 #pragma once
+#include "Spanish.h"
 #include <string_view>
 #include <unordered_map>
 namespace xv::i18n {
 // Translation is selected on the UI thread before each frame.
 inline bool chinese = false;
+inline bool spanish = false;
 inline const char* tr(const char* english) {
+    if (spanish && english) return translateSpanish(english);
     if (!chinese || !english) return english;
     static const std::unordered_map<std::string_view, const char*> labels = {
         {"%zu account camera(s)", "帳號內有 %zu 台攝影機"},

@@ -47,6 +47,10 @@ struct CameraConfig {
 // list but streams two channels, so the picker offers both.
 [[nodiscard]] bool isDualLens(const std::string& model);
 
+// Live views are independent of SD support. Motor support also requires hasMotor.
+[[nodiscard]] bool offersSecondLiveLens(const std::string& model);
+[[nodiscard]] bool experimentalDualSd(const std::string& model);
+
 // Which channel the camera files this lens's SD recordings under.
 //
 // Not the same numbering as the live stream's channel, and not derivable from
@@ -82,7 +86,7 @@ struct CameraConfig {
 // sdPlaybackQuirks.
 [[nodiscard]] bool isPtz2kPro(const std::string& model);
 
-// Models with a verified SD-card catalogue and playback path.
+// Includes opt-in experimental dual-lens playback.
 [[nodiscard]] bool supportsSdPlayback(const std::string& model);
 
 // How one model's firmware wants SD playback asked for. The defaults are what
@@ -175,6 +179,7 @@ struct AppConfig {
     std::string uiFontName = "ProggyVector";
     float uiFontSize = 15.0f;
     bool uiChinese = false; // Traditional Chinese UI instead of English
+    bool uiSpanish = false;
     bool autoUpdateCheck = true;
     // Magnification used while the right mouse button is held over live video.
     // It is intentionally config-file-only for now; 1.0 disables magnification.

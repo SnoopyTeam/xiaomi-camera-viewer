@@ -1,4 +1,6 @@
 #include "media/SdPlayer.h"
+#include "media/SdIndex.h"
+#include "media/DualSync.h"
 
 #include <algorithm>
 #include <chrono>
@@ -31,7 +33,7 @@ constexpr int64_t kResetThresholdMs = 1000;
 // The second tile still opens that same session so RDT can fetch its files;
 // live frames on that socket are the other lens and are not shown.
 std::string playbackChannel(const CameraConfig& camera) {
-    if (isDualLens(camera.model)) {
+    if (offersSecondLiveLens(camera.model)) {
         return {};
     }
     return camera.channel;
@@ -142,7 +144,13 @@ SdPlayer::~SdPlayer() {
 void SdPlayer::open(D3D11Context& gpu, CameraConfig camera, AccountConfig account) {
     close();
 
+    filePaused_ = false;
+    otherFailed_ = false;
+    dualEnabled_ = true;
+    otherLoading_ = false;
+    indexTried_ = false;
     camera_ = std::move(camera);
+    storageChannel_ = recordingFileChannel(camera_);
     account_ = std::move(account);
     gpu_ = &gpu;
 
@@ -156,6 +164,8 @@ void SdPlayer::open(D3D11Context& gpu, CameraConfig camera, AccountConfig accoun
     {
         std::scoped_lock lock(clipsMutex_);
         clips_.clear();
+        // Invalidate the previous camera's browser even if this open fails.
+        catalogueVersion_.fetch_add(1, std::memory_order_acq_rel);
     }
     {
         std::scoped_lock lock(commandMutex_);
@@ -217,6 +227,10 @@ void SdPlayer::close() {
     }
 
     clearFileQueue();
+    cachedOther_.reset();
+    otherIndex_.clear();
+    otherTexture_.reset();
+    av_frame_free(&pendingOther_);
     fileAudioDecoder_.close();
     gpu_ = nullptr;
 
@@ -626,8 +640,28 @@ void SdPlayer::loadCatalogue() {
     // Each lens keeps its own catalogue, and their clip boundaries do not line
     // up: on a CW500 only about 1,300 of some 20,500 starts are shared. So this
     // has to be the tile's own channel, not channel 0 with the starts reused.
-    const Json answer = Bridge::instance().streamCommand(
-        stream(), {{"method", "recordings.list"}, {"channel", fileChannel()}});
+    const auto list = [this](uint32_t channel) {
+        Json response = Bridge::instance().streamCommand(
+            stream(), {{"method", "recordings.list"}, {"channel", channel}});
+        XV_INFO("{}: SD index channel={} ok={} clips={}", camera_.label(), channel,
+                responseOk(response), response.contains("clips") ? response["clips"].size() : 0);
+        return response;
+    };
+    const bool secondary = experimentalDualSd(camera_.model) && recordingFileChannel(camera_) == 10;
+    uint32_t selected = recordingFileChannel(camera_);
+    Json answer = list(selected);
+    const auto emptyIndex = [&answer]() {
+        return emptySdIndex(responseOk(answer), answer.contains("clips") && !answer["clips"].empty(),
+                            responseOk(answer) ? std::string{} : responseError(answer));
+    };
+    if (secondary && emptyIndex() && !stopping_.load()) {
+        selected = 1;
+        answer = list(selected);
+        if (emptyIndex()) {
+            setError("No clips found for lens 2 (SD channels 10 and 1). Check lens 1.");
+            return;
+        }
+    }
 
     if (!responseOk(answer)) {
         setError(responseError(answer));
@@ -644,10 +678,12 @@ void SdPlayer::loadCatalogue() {
     }
 
     if (clips.empty()) {
-        setError("The camera has no recordings, or no card");
+        setError(secondary ? "No clips found for lens 2 (SD channels 10 and 1). Check lens 1."
+                           : "The camera has no recordings, or no card");
         return;
     }
 
+    storageChannel_ = selected;
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - started);
     XV_INFO("{}: {} clips on the card, read in {}ms", camera_.label(), clips.size(),
@@ -907,23 +943,21 @@ void SdPlayer::serviceAudio(const uint8_t* data, const XmbFrame& meta) {
 }
 
 bool SdPlayer::present(D3D11Context& gpu, VideoFrameTexture& texture) {
-    if (dropPicture_.exchange(false, std::memory_order_acq_rel)) {
-        texture.reset();
-        std::scoped_lock lock(frameMutex_);
-        if (pendingFrame_ != nullptr) {
-            av_frame_free(&pendingFrame_);
-        }
-        return false;
-    }
-
+    if (dropPicture_.exchange(false)) texture.reset();
     AVFrame* frame = nullptr;
-
+    AVFrame* other = nullptr;
+    bool clear = false;
     {
         std::scoped_lock lock(frameMutex_);
-        frame = pendingFrame_;
-        pendingFrame_ = nullptr;
+        std::swap(frame,pendingFrame_);
+        std::swap(other,pendingOther_);
+        std::swap(clear,clearOther_);
     }
-
+    if (clear) otherTexture_.reset();
+    if (other) {
+        otherTexture_.update(gpu,other);
+        av_frame_free(&other);
+    }
     if (frame == nullptr) {
         return false;
     }
@@ -944,6 +978,11 @@ size_t SdPlayer::clipCount() const {
 }
 
 void SdPlayer::play(int64_t instant) {
+    if (usesFilePlayback()) {
+        fileAbort_ = true;
+        filePaused_ = false;
+        fileSignal_.notify_all();
+    }
     requestPlay(instant, false);
 }
 
@@ -1019,6 +1058,15 @@ void SdPlayer::setSpeed(int speed) {
 }
 
 void SdPlayer::togglePause() {
+    if (usesFilePlayback()) {
+        std::scoped_lock lock(statusMutex_);
+        if (!filePlaying_ || (status_.state != SdState::Playing && status_.state != SdState::Paused)) return;
+        filePaused_ = !filePaused_.load();
+        status_.state = filePaused_ ? SdState::Paused : SdState::Playing;
+        status_.message = filePaused_ ? "Paused" : "Playing";
+        fileSignal_.notify_all();
+        return;
+    }
     SdState state = SdState::Idle;
     {
         std::scoped_lock lock(statusMutex_);
@@ -1032,6 +1080,7 @@ void SdPlayer::togglePause() {
 }
 
 void SdPlayer::stop() {
+    if (usesFilePlayback()) { filePaused_ = false; fileAbort_ = true; fileSignal_.notify_all(); }
     awaitingFirstFrame_.store(false, std::memory_order_release);
     {
         std::scoped_lock lock(commandMutex_);
@@ -1097,7 +1146,8 @@ int64_t SdPlayer::seekBy(int64_t seconds) {
         }
         // Kept on the card: before the oldest clip there is nothing to ask
         // for, and past the newest the camera is still writing.
-        target = std::clamp(target, clips_.front().start, clips_.back().start);
+        const auto end = clips_.back().start + (usesFilePlayback() ? std::max(0,clips_.back().duration-1) : 0);
+        target = std::clamp(target, clips_.front().start, end);
     }
 
     play(target);
@@ -1252,12 +1302,16 @@ void SdPlayer::setError(const std::string& error) {
 void SdPlayer::invalidatePicture() {
     dropPicture_.store(true, std::memory_order_release);
     std::scoped_lock lock(frameMutex_);
+    av_frame_free(&pendingOther_);
+    clearOther_ = true;
     if (pendingFrame_ != nullptr) {
         av_frame_free(&pendingFrame_);
     }
 }
 
 bool SdPlayer::usesFilePlayback() const {
+    // Avoid assuming a firmware-specific seek command on these two models.
+    if (experimentalDualSd(camera_.model)) return true;
     // The second lens is fetched clip by clip over RDT rather than streamed.
     // Streaming it is not refused -- the camera answers a well-formed request
     // with filefound and vchn 10 -- but it is not dependable: repeated attempts
@@ -1271,7 +1325,7 @@ bool SdPlayer::usesFilePlayback() const {
 }
 
 uint32_t SdPlayer::fileChannel() const {
-    return recordingFileChannel(camera_);
+    return storageChannel_.load();
 }
 
 bool SdPlayer::commandInterrupted() {
@@ -1307,7 +1361,129 @@ bool SdPlayer::fetchRecordingFile(const SdClip& clip, uint32_t channel, std::fil
     return true;
 }
 
-bool SdPlayer::enqueueClip(size_t index, bool reportError) {
+void SdPlayer::setPaired(bool enable) {
+    dualEnabled_ = enable;
+    if (!enable) {
+        std::scoped_lock lock(frameMutex_);
+        av_frame_free(&pendingOther_);
+        clearOther_ = true;
+        return;
+    }
+    const auto st = status();
+    const auto at = st.position > 0 ? st.position : st.requested;
+    if (at > 0 && (st.state == SdState::Playing || st.state == SdState::Paused)) play(at);
+}
+
+// Both indexes and transfers share the existing camera session, on commandThread_.
+void SdPlayer::pairFiles(FileJob& job) {
+    struct Finish {
+        PeerBatch& batch;
+        ~Finish() { batch.loading = false; }
+    } finish{*job.batch};
+    if (!paired()) { cachedOther_.reset(); return; }
+    if (indexTried_ && otherIndex_.empty()) { job.batch->failed = true; return; }
+    if (otherIndex_.empty()) {
+        const auto readIndex = [&](uint32_t channel) {
+            otherChannel_ = channel;
+            XV_INFO("SD peer: requesting index channel={}",channel);
+            Json r = Bridge::instance().streamCommand(stream(),
+                {{"method","recordings.other"},{"channel",channel}});
+            XV_INFO("SD peer: channel={} ok={} clips={}", channel, responseOk(r),
+                    r.contains("clips") ? r["clips"].size() : 0);
+            if (!responseOk(r) || !r.contains("clips") || !r["clips"].is_array()) return;
+            for (const auto& e : r["clips"]) {
+                if (!e.is_object()) continue;
+                SdClip c{e.value("start",int64_t{}),e.value("duration",int32_t{})};
+                if (c.start > 0 && c.duration > 0) otherIndex_.push_back(c);
+            }
+        };
+        readIndex(fileChannel() == 0 ? 10 : 0);
+        if (otherIndex_.empty() && otherChannel_ == 10 && !stopping_ && !commandInterrupted())
+            readIndex(1);
+        indexTried_ = !commandInterrupted() && !stopping_;
+        std::sort(otherIndex_.begin(), otherIndex_.end(),
+            [](auto& a,auto& b){ return a.start < b.start; });
+        if (otherIndex_.empty()) { job.batch->failed = true; return; }
+    }
+    const auto from = job.clip.start + job.seekMs / 1000;
+    const auto until = job.clip.start + job.clip.duration;
+    for (const auto& c : otherIndex_) {
+        if (c.start >= until) break;
+        if (!dual::overlaps(c.start,c.duration,from,until)) continue;
+        if (!paired() || stopping_ || commandInterrupted()) return;
+        if (!cachedOther_ || cachedOther_->clip.start != c.start) {
+            auto f = std::make_shared<OtherFile>();
+            f->clip = c;
+            std::string err;
+            if (!fetchRecordingFile(c, otherChannel_, f->path, err)) {
+                job.batch->failed = true;
+                continue;
+            }
+            cachedOther_ = f;
+        }
+        std::scoped_lock lock(job.batch->mutex);
+        job.batch->files.push_back(cachedOther_);
+    }
+}
+
+// Read only as far as the primary frame. Keep one look-ahead packet across ticks.
+namespace {
+struct OtherReader {
+    AVFormatContext* fmt = nullptr;
+    AVPacket* pkt = av_packet_alloc();
+    AVFrame* last = nullptr;
+    VideoDecoder decoder;
+    int streamId = -1;
+    int64_t start = -1, first = AV_NOPTS_VALUE, lastMs = -1;
+    bool failed = false;
+    ~OtherReader() {
+        av_packet_free(&pkt);
+        av_frame_free(&last);
+        avformat_close_input(&fmt);
+    }
+    void open(D3D11Context& gpu, const std::filesystem::path& path, int64_t sec) {
+        decoder.close();
+        av_frame_free(&last);
+        avformat_close_input(&fmt);
+        start = sec;
+        first = AV_NOPTS_VALUE;
+        lastMs = -1;
+        failed = true;
+        if (!pkt) return;
+        av_packet_unref(pkt);
+        if (avformat_open_input(&fmt, utf8Of(path).c_str(), nullptr, nullptr) < 0 ||
+            avformat_find_stream_info(fmt,nullptr) < 0) return;
+        streamId = av_find_best_stream(fmt,AVMEDIA_TYPE_VIDEO,-1,-1,nullptr,0);
+        std::string error;
+        if (streamId >= 0) failed = !decoder.open(gpu,fmt->streams[streamId]->codecpar,error);
+    }
+    AVFrame* at(int64_t target, const std::atomic<bool>& abort) {
+        if (failed) return nullptr;
+        const auto ms = [&](int64_t p) {
+            return av_rescale_q(p,fmt->streams[streamId]->time_base,AVRational{1,1000});
+        };
+        while (!abort.load()) {
+            if (!pkt->size && av_read_frame(fmt,pkt) < 0) break;
+            auto pts = pkt->pts == AV_NOPTS_VALUE ? pkt->dts : pkt->pts;
+            if (pkt->stream_index != streamId || pts == AV_NOPTS_VALUE) {
+                av_packet_unref(pkt); continue;
+            }
+            if (first == AV_NOPTS_VALUE) first = ms(pts);
+            const auto time = dual::relativeMs(ms(pts),first);
+            if (time > target) break;
+            decoder.decode(pkt,[&](const AVFrame* frame) {
+                lastMs = frame->pts == AV_NOPTS_VALUE ? time : dual::relativeMs(ms(frame->pts),first);
+                av_frame_free(&last);
+                last = av_frame_clone(frame);
+            });
+            av_packet_unref(pkt);
+        }
+        return last && dual::visible(lastMs,target) ? av_frame_clone(last) : nullptr;
+    }
+};
+}
+
+bool SdPlayer::enqueueClip(size_t index, bool reportError, FileJob& job, int64_t instant) {
     SdClip clip;
     {
         std::scoped_lock lock(clipsMutex_);
@@ -1335,10 +1511,17 @@ bool SdPlayer::enqueueClip(size_t index, bool reportError) {
         return false;
     }
 
+    job.path = std::move(path);
+    job.clip = clip;
+    job.index = index;
+    if (instant > clip.start && instant < clip.start + clip.duration)
+        job.seekMs = (instant - clip.start) * 1000;
     {
         std::scoped_lock lock(fileMutex_);
-        fileQueue_.push_back(FileJob{std::move(path), clip, index});
+        fileQueue_.push_back(job);
     }
+    // Only the file thread owns the primary temporary file after publication.
+    job.path.clear();
     fileSignal_.notify_all();
     return true;
 }
@@ -1372,8 +1555,15 @@ void SdPlayer::abortFilePlayback() {
 
 void SdPlayer::runFilePlayback(int64_t instant) {
     abortFilePlayback();
+    if (stopping_ || commandInterrupted()) return;
+    filePlaying_ = false;
+    filePaused_ = false;
     invalidatePicture();
-
+    {
+        std::scoped_lock lock(statusMutex_);
+        status_.position = 0;
+        status_.requested = instant;
+    }
     size_t index = 0;
     SdClip clip;
     {
@@ -1390,9 +1580,15 @@ void SdPlayer::runFilePlayback(int64_t instant) {
         index = static_cast<size_t>(std::distance(clips_.begin(), found));
     }
 
+    if (clip.duration > 0 && instant >= clip.start + clip.duration) {
+        setError("Sin grabación de la lente seleccionada en ese instante");
+        return;
+    }
     setState(SdState::Playing, "Fetching the recording");
 
-    if (!enqueueClip(index, true)) {
+    otherFailed_ = false;
+    FileJob firstJob;
+    if (!enqueueClip(index, true, firstJob, instant)) {
         filePlaying_.store(false, std::memory_order_release);
         return;
     }
@@ -1408,6 +1604,9 @@ void SdPlayer::runFilePlayback(int64_t instant) {
     XV_INFO("{}: playing lens {} from {} ({}s) via file download", camera_.label(),
             fileChannel(), clip.start, clip.duration);
 
+    // RDT commands remain serial, but the primary is already decoding.
+    pairFiles(firstJob);
+    firstJob.batch.reset();
     size_t next = index + 1;
     size_t total = 0;
     {
@@ -1422,10 +1621,12 @@ void SdPlayer::runFilePlayback(int64_t instant) {
             queued = fileQueue_.size();
         }
         if (queued < 1 && next < total) {
-            if (!enqueueClip(next, false)) {
+            FileJob nextJob;
+            if (!enqueueClip(next, false, nextJob)) {
                 next = total;
                 continue;
             }
+            pairFiles(nextJob);
             ++next;
             continue;
         }
@@ -1560,8 +1761,13 @@ void SdPlayer::playFile(const FileJob& job) {
         return;
     }
 
+    OtherReader peer;
+    otherFailed_ = false;
+    otherLoading_ = paired() && job.batch->loading;
+    std::vector<std::shared_ptr<OtherFile>> ready;
     auto clockBase = std::chrono::steady_clock::now();
     int64_t basePtsMs = -1;
+    bool started = false;
 
     const auto streamPtsMs = [&](int streamIndex, int64_t pts) {
         return av_rescale_q(pts, format->streams[streamIndex]->time_base, AVRational{1, 1000});
@@ -1595,7 +1801,26 @@ void SdPlayer::playFile(const FileJob& job) {
                 basePtsMs = ptsMs;
                 clockBase = std::chrono::steady_clock::now();
             }
+            const auto offset = dual::relativeMs(ptsMs,basePtsMs);
+            if (offset < job.seekMs) {
+                decoder.decode(packet, [](const AVFrame*){});
+                av_packet_unref(packet);
+                continue;
+            }
+            if (!started) {
+                clockBase = std::chrono::steady_clock::now();
+                started = true;
+            }
             for (;;) {
+                if (filePaused_ && !fileAbort_ && !stopping_) {
+                    auto begin = std::chrono::steady_clock::now();
+                    std::unique_lock lock(fileMutex_);
+                    fileSignal_.wait_for(lock,std::chrono::milliseconds(100),[this] {
+                        return !filePaused_ || fileAbort_ || stopping_;
+                    });
+                    clockBase += std::chrono::steady_clock::now() - begin;
+                    continue;
+                }
                 if (stopping_.load(std::memory_order_acquire) ||
                     fileAbort_.load(std::memory_order_acquire)) {
                     break;
@@ -1603,7 +1828,7 @@ void SdPlayer::playFile(const FileJob& job) {
                 const int64_t elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
                                             std::chrono::steady_clock::now() - clockBase)
                                             .count();
-                const int64_t wall = basePtsMs + elapsed;
+                const int64_t wall = basePtsMs + job.seekMs + elapsed;
                 if (ptsMs <= wall + 30) {
                     break;
                 }
@@ -1620,13 +1845,50 @@ void SdPlayer::playFile(const FileJob& job) {
                 break;
             }
 
-            decoder.decode(packet, [this](const AVFrame* frame) { onDecodedFrame(frame); });
+            decoder.decode(packet, [&](const AVFrame* frame) {
+                const auto shown = frame->pts == AV_NOPTS_VALUE ? offset :
+                    dual::relativeMs(streamPtsMs(videoStream,frame->pts),basePtsMs);
+                if (shown < job.seekMs || fileAbort_ || awaitingFirstFrame_) return;
+                const auto absolute = job.clip.start * 1000 + shown;
+                AVFrame* second = nullptr;
+                if (paired()) {
+                    std::scoped_lock lock(job.batch->mutex);
+                    if (ready.size() != job.batch->files.size()) ready = job.batch->files;
+                    otherLoading_ = job.batch->loading.load();
+                    if (job.batch->failed) otherFailed_ = true;
+                }
+                if (paired()) for (const auto& f : ready) {
+                    const auto target = absolute - f->clip.start * 1000;
+                    if (target < 0 || target >= f->clip.duration * 1000LL) continue;
+                    if (peer.start != f->clip.start) {
+                        auto begin = std::chrono::steady_clock::now();
+                        peer.open(*gpu_,f->path,f->clip.start);
+                        second = peer.at(target,fileAbort_);
+                        clockBase += std::chrono::steady_clock::now() - begin;
+                    } else second = peer.at(target,fileAbort_);
+                    if (peer.failed) otherFailed_ = true;
+                    break;
+                }
+                {
+                    std::scoped_lock lock(frameMutex_);
+                    if (fileAbort_ || awaitingFirstFrame_ || stopping_) { av_frame_free(&second); return; }
+                    av_frame_free(&pendingFrame_);
+                    pendingFrame_ = av_frame_clone(frame);
+                    av_frame_free(&pendingOther_);
+                    pendingOther_ = second;
+                    clearOther_ = !second;
+                }
+                std::scoped_lock lock(statusMutex_);
+                status_.width = frame->width;
+                status_.height = frame->height;
+                status_.position = absolute / 1000;
+            });
             {
                 std::scoped_lock lock(statusMutex_);
-                status_.position = job.clip.start + ptsMs / 1000;
                 status_.framesDecoded = decoder.framesDecoded();
             }
-        } else if (isAudio) {
+        } else if (isAudio && !filePaused_ && (job.seekMs == 0 ||
+                   (basePtsMs >= 0 && ptsMs >= basePtsMs + job.seekMs))) {
             AudioPlayer* speaker = speaker_.load(std::memory_order_acquire);
             if (speaker != nullptr) {
                 if (!audioOpen) {

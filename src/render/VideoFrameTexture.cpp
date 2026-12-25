@@ -1,3 +1,4 @@
+#include "render/TileFootprint.h"
 #include "render/VideoFrameTexture.h"
 
 #include "app/Log.h"
@@ -57,8 +58,12 @@ void VideoFrameTexture::reset() {
 bool VideoFrameTexture::ensurePipeline(D3D11Context& gpu, uint32_t width, uint32_t height,
                                        DXGI_FORMAT inputFormat, uint32_t surfaceWidth,
                                        uint32_t surfaceHeight) {
+    const auto levels=TileFootprint::levels(width,height);
     if (processor_ && width == width_ && height == height_ && inputFormat == inputFormat_) {
-        return true;
+        D3D11_TEXTURE2D_DESC current{};
+        outputTexture_->GetDesc(&current);
+        if (levels==current.MipLevels || (!levels && current.MipLevels==
+            1u+uint32_t(std::floor(std::log2(std::max(width,height)))))) return true;
     }
 
     reset();
@@ -85,7 +90,7 @@ bool VideoFrameTexture::ensurePipeline(D3D11Context& gpu, uint32_t width, uint32
     D3D11_TEXTURE2D_DESC texture{};
     texture.Width = width;
     texture.Height = height;
-    texture.MipLevels = 0; // full chain for anti-aliased minification
+    texture.MipLevels = levels;
     texture.ArraySize = 1;
     texture.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     texture.SampleDesc.Count = 1;

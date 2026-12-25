@@ -735,7 +735,7 @@ void drawDiscoveredDevices(App& app) {
 
         ImGui::TableSetColumnIndex(3);
 
-        const bool dual = isDualLens(device.model);
+        const bool dual = offersSecondLiveLens(device.model);
         const bool primaryAdded = app.config().findCamera(device.did, "") != nullptr;
 
         if (dual) {
@@ -745,7 +745,12 @@ void drawDiscoveredDevices(App& app) {
             }
             ImGui::EndDisabled();
 
-            ImGui::SameLine();
+            const float need = ImGui::CalcTextSize(i18n::tr("Add lens 2")).x +
+                               2 * ImGui::GetStyle().FramePadding.x;
+            if (ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x + need <=
+                ImGui::GetCursorScreenPos().x + ImGui::GetContentRegionAvail().x) {
+                ImGui::SameLine();
+            }
             const bool secondaryAdded = app.config().findCamera(device.did, "1") != nullptr;
             ImGui::BeginDisabled(secondaryAdded);
             if (ImGui::SmallButton(i18n::tr("Add lens 2"))) {

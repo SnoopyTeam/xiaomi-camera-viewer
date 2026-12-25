@@ -550,6 +550,22 @@ func (s *Session) InspectIndex(channel uint32) (recordings.IndexInspect, error) 
 }
 
 func (s *Session) fetchIndex(channel uint32) ([]byte, error) {
+	return s.fetchIndexWithin(channel, indexTimeout)
+}
+
+// Paired playback switches from a file to a catalogue on the same RDT pipe.
+// Reset the assembler before the next request, like FetchRecording does.
+func (s *Session) OtherRecordings(channel uint32) ([]recordings.Clip, error) {
+	s.requestRDTReset()
+	time.Sleep(rdtPollInterval + 5*time.Millisecond)
+	payload, err := s.fetchIndexWithin(channel, 5*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	return recordings.ParseIndex(payload)
+}
+
+func (s *Session) fetchIndexWithin(channel uint32, timeout time.Duration) ([]byte, error) {
 	// Anything already on the feed answers an earlier question.
 	drain(s.rdtFeed)
 
@@ -557,7 +573,7 @@ func (s *Session) fetchIndex(channel uint32) ([]byte, error) {
 		return nil, fmt.Errorf("stream: ask for the recording index: %w", err)
 	}
 
-	deadline := time.After(indexTimeout)
+	deadline := time.After(timeout)
 	for {
 		select {
 		case msg := <-s.rdtFeed:
@@ -570,7 +586,7 @@ func (s *Session) fetchIndex(channel uint32) ([]byte, error) {
 
 		case <-deadline:
 			return nil, fmt.Errorf(
-				"stream: no recording index after %s; the camera may have no card", indexTimeout)
+				"stream: no recording index after %s; the camera may have no card", timeout)
 
 		case <-s.done:
 			return nil, ErrClosed

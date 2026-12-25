@@ -1,4 +1,8 @@
+#include "app/Tray.h"
+#include "media/LiveWake.h"
 #include "app/App.h"
+#include "app/SdLive.h"
+#include "app/ViewerMetrics.h"
 
 #include <windows.h>
 
@@ -39,6 +43,7 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM,
 namespace xv {
 namespace {
 
+tray::Desktop desktop;
 constexpr wchar_t kWindowClass[] = L"XiaomiViewerWindow";
 constexpr wchar_t kWindowTitle[] = L"Xiaomi Camera Viewer";
 
@@ -530,6 +535,34 @@ LRESULT CALLBACK App::windowProc(HWND window, UINT message, WPARAM wParam, LPARA
 }
 
 LRESULT App::handleMessage(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (desktop.taskbarCreated && message==desktop.taskbarCreated) {
+        desktop.shellRestart();
+        return 0;
+    }
+    if (message==tray::restoreMessage) {
+        desktop.show();
+        restorePending_=true;
+        return 0;
+    }
+    if (message==tray::hideMessage) {
+        if (!desktop.hide()) {
+            if (IsIconic(window)) ShowWindow(window,SW_RESTORE);
+            desktop.error(config_.uiSpanish?L"No se pudo crear el icono. El visor seguirá visible.":
+                                            L"Tray icon unavailable. The viewer will stay visible.");
+        }
+        return 0;
+    }
+    if (message==tray::callback && wParam==17) {
+        desktop.es=config_.uiSpanish;
+        if(lParam==WM_LBUTTONUP || lParam==WM_LBUTTONDBLCLK || lParam==NIN_KEYSELECT) {
+            desktop.show();
+            restorePending_=true;
+        } else if (lParam==WM_RBUTTONUP || lParam==WM_CONTEXTMENU) {
+            desktop.menu(running_);
+            if (!desktop.hidden) restorePending_=true;
+        }
+        return 0;
+    }
     if (ImGui_ImplWin32_WndProcHandler(window, message, wParam, lParam)) {
         return 1;
     }
@@ -538,11 +571,12 @@ LRESULT App::handleMessage(HWND window, UINT message, WPARAM wParam, LPARAM lPar
     // --- The frame the app draws instead of Windows ---
 
     case WM_NCCALCSIZE:
-        if (wParam == TRUE) {
+        if (wParam == TRUE && !fullscreen_) {
             auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam);
             params->rgrc[0] = frameless::clientRectFor(window, params->rgrc[0]);
             return 0;
         }
+        if (wParam == TRUE && fullscreen_) return 0;
         break;
 
     case WM_NCHITTEST:
@@ -590,9 +624,12 @@ LRESULT App::handleMessage(HWND window, UINT message, WPARAM wParam, LPARAM lPar
 
     case WM_SIZE:
         if (wParam == SIZE_MINIMIZED) {
-            occluded_ = true;
+            restorePending_ = true;
+            pendingWidth_ = pendingHeight_ = 0;
+            XV_INFO("restore: minimized");
+            if (desktop.minimize && !desktop.hidden && desktop.window)
+                PostMessageW(window,tray::hideMessage,0,0);
         } else {
-            occluded_ = false;
             // Resizing during the message is legal but resizing once per frame
             // keeps the swap chain and ImGui in step.
             pendingWidth_ = LOWORD(lParam);
@@ -600,11 +637,33 @@ LRESULT App::handleMessage(HWND window, UINT message, WPARAM wParam, LPARAM lPar
         }
         return 0;
 
+    case WM_DISPLAYCHANGE:
+        restorePending_ = true;
+        break;
+
+    case WM_KEYDOWN:
+        if (wParam == VK_F5 && (::GetKeyState(VK_CONTROL) & 0x8000) &&
+            (::GetKeyState(VK_SHIFT) & 0x8000)) {
+            if (!(lParam & (1L << 30))) restorePending_ = true;
+            return 0;
+        }
+        break;
+
+    case WM_POWERBROADCAST:
+        if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
+            restorePending_ = true;
+        }
+        break;
+
     case WM_GETMINMAXINFO:
         reinterpret_cast<MINMAXINFO*>(lParam)->ptMinTrackSize = POINT{900, 600};
         return 0;
 
     case WM_SYSCOMMAND:
+        if ((wParam & 0xFFF0)==SC_MINIMIZE && desktop.minimize && desktop.window) {
+            PostMessageW(window,tray::hideMessage,0,0);
+            return 0;
+        }
         if (fullscreen_) {
             switch (wParam & 0xFFF0) {
             case SC_MOVE:
@@ -623,10 +682,13 @@ LRESULT App::handleMessage(HWND window, UINT message, WPARAM wParam, LPARAM lPar
         break;
 
     case WM_CLOSE:
-        running_ = false;
+        if (desktop.closeToTray && desktop.window && !desktop.hidden)
+            PostMessageW(window,tray::hideMessage,0,0);
+        else running_ = false;
         return 0;
 
     case WM_DESTROY:
+        desktop.remove();
         ::PostQuitMessage(0);
         return 0;
 
@@ -646,7 +708,8 @@ bool App::createWindow(HINSTANCE instance, int showCommand, std::string& error) 
     wc.lpfnWndProc = &App::windowProc;
     wc.hInstance = instance;
     wc.hCursor = ::LoadCursorW(nullptr, IDC_ARROW);
-    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW);
+    // The full client area is painted by Direct3D.
+    wc.hbrBackground = nullptr;
     wc.lpszClassName = kWindowClass;
 
     // Both sizes are loaded from our own resources: the large one is what
@@ -689,8 +752,13 @@ bool App::createWindow(HINSTANCE instance, int showCommand, std::string& error) 
     ::SetWindowPos(window_, nullptr, 0, 0, 0, 0,
                    SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
 
-    ::ShowWindow(window_, restorePlacement(showCommand));
-    ::UpdateWindow(window_);
+    desktop.window=window_;
+    const int requested=restorePlacement(showCommand);
+    desktop.restoreMode=requested==SW_SHOWMAXIMIZED?SW_SHOWMAXIMIZED:SW_SHOWNORMAL;
+    if (!desktop.startHidden || !config_.account.valid() || !desktop.hide(true)) {
+        ::ShowWindow(window_,requested);
+        ::UpdateWindow(window_);
+    }
     return true;
 }
 
@@ -767,6 +835,7 @@ void App::rememberPlacement() {
     // A minimized window keeps the state it will go back to in its flags, so
     // closing from the taskbar still remembers that it was maximized.
     config_.window.maximized =
+        (desktop.hidden && desktop.restoreMode==SW_SHOWMAXIMIZED) ||
         placement.showCmd == SW_SHOWMAXIMIZED ||
         (placement.showCmd == SW_SHOWMINIMIZED && (placement.flags & WPF_RESTORETOMAXIMIZED) != 0);
 }
@@ -886,6 +955,7 @@ bool App::setupImGui() {
         font = addConfiguredFont(io.Fonts, config_, fontError);
     }
     i18n::chinese = config_.uiChinese;
+    i18n::spanish = config_.uiSpanish;
     if (font) {
         io.FontDefault = font;
         runtimeFonts_.push_back({config_.uiFont, config_.uiFontName, font, config_.uiChinese});
@@ -1004,6 +1074,8 @@ int App::run(HINSTANCE instance, int showCommand) {
     ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
 
     config_ = AppConfig::load();
+    desktop.load(AppConfig::directory(),config_.uiSpanish);
+    struct TrayCleanup { ~TrayCleanup(){desktop.remove();} } trayCleanup;
     log::init(AppConfig::logPath());
     XV_INFO("Xiaomi Camera Viewer {} starting", XV_VERSION);
 
@@ -1042,6 +1114,12 @@ int App::run(HINSTANCE instance, int showCommand) {
     }
 
     MSG message{};
+    unsigned displayFailures = 0;
+    bool hidden = false;
+    ULONGLONG recheckAt = 0;
+    const auto waitForWindow = [](DWORD ms) {
+        ::MsgWaitForMultipleObjectsEx(0, nullptr, ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    };
     while (running_) {
         while (::PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
             ::TranslateMessage(&message);
@@ -1054,23 +1132,103 @@ int App::run(HINSTANCE instance, int showCommand) {
             break;
         }
 
-        if (pendingWidth_ != 0 && pendingHeight_ != 0) {
-            gpu_.resize(pendingWidth_, pendingHeight_);
-            pendingWidth_ = 0;
-            pendingHeight_ = 0;
+        if (desktop.hidden) {
+            // Complete sign-in, diagnostics, recording and update work without rendering.
+            pumpTasks();
+            if (desktop.startingHidden && !login_.busy) {
+                desktop.startingHidden=false;
+                if (!signedIn_ || config_.cameras.empty()) desktop.show();
+            }
+            restorePending_=true;
+            if (desktop.hidden) {
+                waitForWindow(200);
+                continue;
+            }
         }
-
-        if (occluded_) {
-            // Nothing is visible, so yield instead of spinning on an empty
-            // present that DXGI would reject anyway.
-            ::Sleep(80);
+        // WM_SIZE messages can be coalesced or arrive during Present.
+        // A stale minimize flag must never keep a visible window asleep.
+        if (::IsIconic(window_)) {
+            restorePending_ = true;
+            recheckAt = 0;
+            waitForWindow(250);
             continue;
         }
 
-        frame();
+        const bool restoring = restorePending_;
+        // Ask Windows to recompute the non-client area after it commits
+        // the restore, without moving the window or changing its Z order.
+        if (restoring) recheckAt = ::GetTickCount64() + 450;
+        const bool recheck = recheckAt && ::GetTickCount64() >= recheckAt;
+        if (recheck) recheckAt = 0;
+        if ((restoring || recheck) && !fullscreen_ && ::IsZoomed(window_)) {
+            if (!::SetWindowPos(window_, nullptr, 0, 0, 0, 0,
+                  SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
+                  SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOCOPYBITS)) {
+                XV_WARN("restore: frame recalculation failed {}", ::GetLastError());
+            }
+            POINT origin{};
+            if (::ClientToScreen(window_, &origin)) {
+                XV_INFO("restore: desktop origin {},{} dpi {} primary {}",
+                    origin.x, origin.y, ::GetDpiForWindow(window_),
+                    ::MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST) ==
+                    ::MonitorFromPoint(POINT{0,0}, MONITOR_DEFAULTTOPRIMARY));
+            }
+            ::InvalidateRect(window_, nullptr, FALSE);
+        }
+        if (restoring || pendingWidth_ || pendingHeight_ || recheck) {
+            RECT area{};
+            if (!::GetClientRect(window_, &area) || area.right <= 0 || area.bottom <= 0) {
+                restorePending_ = true;
+                waitForWindow(80);
+                continue;
+            }
+            // Clear before calling DXGI so a reentrant WM_SIZE survives.
+            restorePending_ = false;
+            pendingWidth_ = pendingHeight_ = 0;
+            if (restoring) XV_INFO("restore: rebuilding {}x{}", area.right, area.bottom);
+            if (!gpu_.resize(area.right, area.bottom, restoring)) {
+                restorePending_ = true;
+                ++displayFailures;
+                waitForWindow(displayFailures < 5 ? 100 : 2000);
+                continue;
+            }
+            if (::IsIconic(window_)) {
+                restorePending_ = true;
+                continue;
+            }
+        }
+
+        const auto began=std::chrono::steady_clock::now();
+        const bool gridFrame = screen_==Screen::Grid;
+        if(gridFrame) liveWake().begin();
+        const HRESULT hr = frame(restoring);
+        if (FAILED(hr)) {
+            restorePending_ = true;
+            ++displayFailures;
+            waitForWindow(displayFailures < 5 ? 100 : 2000);
+        } else if (hr == DXGI_STATUS_OCCLUDED) {
+            if (!hidden) XV_INFO("restore: display occluded");
+            hidden = true;
+            waitForWindow(100);
+        } else {
+            if (restoring || hidden || displayFailures) XV_INFO("restore: frame presented");
+            hidden = false;
+            displayFailures = 0;
+            // Throttle redundant grid repaints on high-refresh monitors. Wake on input.
+            if (screen_==Screen::Grid && !restoring && !ImGui::IsAnyItemActive()) {
+                const auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now()-began).count();
+                if (elapsed<31) waitForWindow(static_cast<DWORD>(31-elapsed));
+                if (gridFrame && !streams_.empty() && !ImGui::GetIO().WantTextInput &&
+                    !ImGui::GetIO().MouseDown[0] && !ImGui::GetIO().MouseDown[1])
+                    liveWake().waitIfIdle(38);
+            }
+        }
     }
 
+    desktop.remove();
     XV_INFO("shutting down");
+    if (screen_ == Screen::SdCard) closeSdPlayback(false);
     programUpdate_.cancel();
     cameraDiagnostics_.cancel();
     playback_.close();
@@ -1088,10 +1246,12 @@ int App::run(HINSTANCE instance, int showCommand) {
     return 0;
 }
 
-void App::frame() {
+HRESULT App::frame(bool restoring) {
+    if (restoring) XV_INFO("restore: refreshing UI");
     pumpTasks();
     applyPendingUiFont();
     i18n::chinese = config_.uiChinese;
+    i18n::spanish = config_.uiSpanish;
 
     // The live grid takes Tab and the arrow keys for itself: Tab picks the camera
     // and the arrows point it. ImGui's keyboard navigation wants the same keys for
@@ -1107,6 +1267,7 @@ void App::frame() {
 
     ImGui_ImplDX11_NewFrame();
     ImGui_ImplWin32_NewFrame();
+    if (restoring) io.DeltaTime = 1.0f / 60.0f;
     ImGui::NewFrame();
 
     handleGlobalKeys();
@@ -1179,6 +1340,7 @@ void App::frame() {
     }
 
     ImGui::Render();
+    if (restoring) XV_INFO("restore: drawing {} vertices", ImGui::GetDrawData()->TotalVtxCount);
 
     constexpr float kClear[4] = {0.06f, 0.07f, 0.08f, 1.0f};
     gpu_.beginFrame(kClear);
@@ -1190,7 +1352,8 @@ void App::frame() {
     ImGui::UpdatePlatformWindows();
     ImGui::RenderPlatformWindowsDefault();
 
-    gpu_.present(true);
+    if (restoring) XV_INFO("restore: presenting");
+    return gpu_.present(true);
 }
 
 void App::handleGlobalKeys() {
@@ -1257,7 +1420,9 @@ void App::drawMenuBar() {
                             SW_SHOWNORMAL);
         }
         ImGui::Separator();
-        if (ImGui::MenuItem(i18n::tr("Exit"), "Alt+F4")) {
+        desktop.options(config_.uiSpanish);
+        ImGui::Separator();
+        if (ImGui::MenuItem(i18n::tr("Exit"), desktop.closeToTray?nullptr:"Alt+F4")) {
             running_ = false;
         }
         ImGui::EndMenu();
@@ -1296,7 +1461,9 @@ void App::drawMenuBar() {
                 for (size_t i = 0; i < config_.cameras.size(); ++i) {
                     const CameraConfig& camera = config_.cameras[i];
                     const bool supported = sdPlaybackSupported(camera);
-                    if (ImGui::MenuItem(camera.label().c_str(), nullptr, false, supported)) {
+                    const auto sdLabel = camera.label() +
+                        (experimentalDualSd(camera.model) ? " (experimental)" : "");
+                    if (ImGui::MenuItem(sdLabel.c_str(), nullptr, false, supported)) {
                         openSdPlayback(i);
                     }
                     if (!supported) {
@@ -1324,8 +1491,7 @@ void App::drawMenuBar() {
     }
 
     if (signedIn_) {
-        // Neither player screen has live streams to act on: both stopped them to
-        // get the camera to themselves.
+        // Restart all would reopen the camera reserved for the SD player.
         if (ImGui::BeginMenu(i18n::tr("Streams"),
                              screen_ != Screen::Playback && screen_ != Screen::SdCard)) {
             // "Restart", because it rebuilds the tiles from the camera list and
@@ -1401,12 +1567,20 @@ void App::drawMenuBar() {
         if (ImGui::MenuItem(i18n::tr("Traditional Chinese"), nullptr, config_.uiChinese)) {
             if (!config_.uiChinese) {
                 config_.uiChinese = true;
+                config_.uiSpanish = false;
                 pendingUiFontReload_ = true;
                 config_.save();
             }
         }
-        if (ImGui::MenuItem("English", nullptr, !config_.uiChinese)) {
-            if (config_.uiChinese) {
+        if (ImGui::MenuItem("Español", nullptr, config_.uiSpanish) && !config_.uiSpanish) {
+            config_.uiChinese = false;
+            config_.uiSpanish = true;
+            pendingUiFontReload_ = true;
+            config_.save();
+        }
+        if (ImGui::MenuItem("English", nullptr, !config_.uiChinese && !config_.uiSpanish)) {
+            if (config_.uiChinese || config_.uiSpanish) {
+                config_.uiSpanish = false;
                 config_.uiChinese = false;
                 pendingUiFontReload_ = true;
                 config_.save();
@@ -1475,17 +1649,18 @@ void App::drawMenuBar() {
     if (signedIn_ && !streams_.empty()) {
         int live = 0;
         for (const auto& stream : streams_) {
-            if (stream->worker && stream->worker->status().state == StreamState::Streaming) {
+            if (!stream->pausedForSd && stream->worker && stream->worker->running() &&
+                stream->worker->status().state == StreamState::Streaming) {
                 ++live;
             }
         }
-        std::string summary = (i18n::chinese ? std::format("{}/{} 台在線", live, streams_.size()) : std::format("{} of {} live", live, streams_.size()));
+        std::string summary = (i18n::chinese ? std::format("{}/{} 台在線", live, streams_.size()) : i18n::spanish ? std::format("{} de {} en directo", live, streams_.size()) : std::format("{} of {} live", live, streams_.size()));
         const GlobalRecorder::Status global = globalRecorder_.status();
         if (global.state == GlobalRecorder::State::Preparing) {
-            summary += std::format("  |  preparing {}/{}", global.prepared, global.participants);
+            summary += i18n::spanish ? std::format("  |  preparando {}/{}", global.prepared, global.participants) : std::format("  |  preparing {}/{}", global.prepared, global.participants);
         } else if (global.state == GlobalRecorder::State::Recording) {
             const int64_t seconds = global.durationMs / 1000;
-            summary += std::format("  |  ALL REC {}:{:02}", seconds / 60, seconds % 60);
+            summary += i18n::spanish ? std::format("  |  GRABANDO {}:{:02}", seconds / 60, seconds % 60) : std::format("  |  ALL REC {}:{:02}", seconds / 60, seconds % 60);
         }
         const float width = ImGui::CalcTextSize(summary.c_str()).x;
         ImGui::SameLine(ImGui::GetWindowWidth() - captionWidth - width - 16.0f);
@@ -1493,6 +1668,7 @@ void App::drawMenuBar() {
                                ? theme::kFailed
                                : live > 0 ? theme::kLive : theme::kMuted,
                            "%s", summary.c_str());
+        viewerMetrics(gpu_,live,i18n::spanish);
     }
 
     drawCaptionButtons(dragFrom);
@@ -1508,7 +1684,8 @@ void App::drawCaptionButtons(float dragFrom) {
 
     ImGui::SetCursorPos(ImVec2(first, 0.0f));
     if (ImGui::InvisibleButton("##minimize", size)) {
-        ::ShowWindow(window_, SW_MINIMIZE);
+        // Minimize between frames instead of changing the window during rendering.
+        ::PostMessageW(window_, WM_SYSCOMMAND, SC_MINIMIZE, 0);
     }
     paintCaptionButton(ImGui::GetItemRectMin(), size, CaptionGlyph::Minimize, ImGui::IsItemHovered(),
                        ImGui::IsItemActive(), false);
@@ -1525,7 +1702,7 @@ void App::drawCaptionButtons(float dragFrom) {
 
     ImGui::SetCursorPos(ImVec2(first + size.x * 2.0f, 0.0f));
     if (ImGui::InvisibleButton("##close", size)) {
-        running_ = false;
+        PostMessageW(window_, WM_CLOSE, 0, 0);
     }
     paintCaptionButton(ImGui::GetItemRectMin(), size, CaptionGlyph::Close, ImGui::IsItemHovered(),
                        ImGui::IsItemActive(), true);
@@ -1800,6 +1977,7 @@ void App::setCaptcha(const std::string& base64Png) {
 }
 
 void App::signOut() {
+    if (screen_ == Screen::SdCard) closeSdPlayback(false);
     cameraDiagnostics_.cancel();
     diagnosticResumeCameras_.clear();
     diagnosticsView_.selectedDid.clear();
@@ -2383,7 +2561,7 @@ void App::openRecordingDialog() {
     // session open. Left running it would go on pulling video from a camera
     // nothing is showing.
     if (screen_ == Screen::SdCard) {
-        closeSdPlayback(false);
+        closeSdPlayback();
     }
 
     const auto directory = config_.recordingsDirectory();
@@ -2446,15 +2624,13 @@ void App::closePlayback(bool resumeLive) {
 }
 
 // leavePlayerScreens gives up whatever a player screen was holding before the
-// menu moves somewhere else. Both of them suspended the live grid to get here,
-// and both have to hand it back; the screen itself is chosen by the caller,
-// which is why neither is asked to resume.
+// menu moves somewhere else. Restore paused workers before changing screens.
 void App::leavePlayerScreens() {
     if (screen_ == Screen::Playback) {
-        closePlayback(false);
+        closePlayback();
     }
     if (screen_ == Screen::SdCard) {
-        closeSdPlayback(false);
+        closeSdPlayback();
     }
 
     // Whichever it was, the live grid was stopped to make room for it.
@@ -2478,26 +2654,21 @@ void App::openSdPlayback(size_t cameraIndex) {
         return;
     }
 
-    if (globalRecorder_.active()) {
-        const int answer = ::MessageBoxA(
-            window_,
-            "A recording is in progress. Opening a camera's card stops every live "
-            "stream, which ends it. Continue?",
-            "Recording in progress", MB_OKCANCEL | MB_ICONWARNING);
-        if (answer != IDOK) {
-            return;
-        }
+    if (camera.did.empty()) return;
+    if (globalRecorder_.active() || std::any_of(streams_.begin(), streams_.end(),
+        [&](const auto& s) { return s->config.did == camera.did && recording(*s); })) {
+        ::MessageBoxW(window_, i18n::spanish
+            ? L"Detén la grabación global o la de esta cámara antes de abrir la microSD."
+            : L"Stop the global recording or this camera's recording before opening the microSD.",
+            L"Xiaomi Viewer", MB_OK | MB_ICONINFORMATION);
+        return;
     }
 
+    if (screen_ == Screen::Playback) closePlayback();
+    sdPlayer_.mute();
     sdPlayer_.close();
-
-    // One session per camera. The grid is streaming this camera already, and a
-    // second connection would be arguing with the first over the same
-    // peer-to-peer link.
-    if (!sdSuspendedLive_) {
-        stopStreams();
-        sdSuspendedLive_ = true;
-    }
+    muteAll();
+    switchSdLive(camera.did);
 
     XV_INFO("opening the card on {}", camera.label());
     sdTexture_.reset();
@@ -2505,18 +2676,34 @@ void App::openSdPlayback(size_t cameraIndex) {
     screen_ = Screen::SdCard;
 }
 
+void App::switchSdLive(const std::string& cardDid) {
+    for (auto& s : streams_) {
+        if (!s->worker) continue;
+        const auto action = sdLiveAction(s->config.did, cardDid, s->worker->running(),
+                                         s->pausedForSd, s->config.enabled);
+        if (action == SdLiveAction::Pause) {
+            s->worker->mute();
+            s->worker->stop();
+            s->texture.reset();
+            s->pausedForSd = true;
+            XV_INFO("SD: paused {}", s->config.label());
+        } else if (s->config.did != cardDid || cardDid.empty()) {
+            s->pausedForSd = false;
+            if (action == SdLiveAction::Resume) {
+                restartStream(*s);
+                XV_INFO("SD: resumed {}", s->config.label());
+            }
+        }
+    }
+}
+
 void App::closeSdPlayback(bool resumeLive) {
     sdPlayer_.mute();
     sdPlayer_.close();
     sdTexture_.reset();
 
-    const bool shouldResume = sdSuspendedLive_;
-    sdSuspendedLive_ = false;
-
-    if (resumeLive && signedIn_ && shouldResume) {
-        startStreams();
-        screen_ = config_.cameras.empty() ? Screen::Cameras : Screen::Grid;
-    } else if (resumeLive) {
+    if (resumeLive && signedIn_) switchSdLive({});
+    if (resumeLive) {
         screen_ = signedIn_ ? (config_.cameras.empty() ? Screen::Cameras : Screen::Grid)
                             : Screen::Login;
     }

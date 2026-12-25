@@ -28,5 +28,12 @@ int main() {
 
     chinese = false;
     assert(std::string_view(tr("Profile %s")) == "Profile %s");
+    spanish = true;
+    assert(std::string_view(tr("Language")) == "Idioma");
+    assert(std::string_view(tr("Camera settings")) == "Ajustes de cámara");
+    assert(std::string_view(tr("missing")) == "missing");
+    assert(tr(nullptr) == nullptr);
+    std::snprintf(buffer, sizeof buffer, tr("%zu clips, %s to %s"), size_t(5), "A", "B");
+    assert(std::string_view(buffer) == "5 clips, de A a B");
     return 0;
 }

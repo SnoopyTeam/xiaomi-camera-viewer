@@ -1,0 +1,13 @@
+#pragma once
+#include <cstdint>
+namespace xv::dual {
+inline bool overlaps(int64_t start, int duration, int64_t from, int64_t until) {
+    return duration > 0 && start < until && start + duration > from;
+}
+inline int64_t relativeMs(int64_t pts, int64_t first) {
+    return pts > first ? pts - first : 0;
+}
+inline bool visible(int64_t frameMs, int64_t targetMs) {
+    return frameMs >= 0 && frameMs <= targetMs && targetMs - frameMs <= 350;
+}
+}

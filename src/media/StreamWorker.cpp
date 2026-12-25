@@ -1,3 +1,4 @@
+#include "media/LiveWake.h"
 #include "media/StreamWorker.h"
 
 #include <algorithm>
@@ -487,32 +488,23 @@ bool StreamWorker::session(D3D11Context& gpu) {
 }
 
 void StreamWorker::onDecodedFrame(const AVFrame* frame) {
-    AVFrame* copy = av_frame_alloc();
-    if (copy == nullptr) {
-        return;
-    }
-
-    // A reference, not a pixel copy: this just bumps the refcount on the
-    // decoder's D3D11 surface so it survives until the render thread is done.
-    if (av_frame_ref(copy, frame) < 0) {
-        av_frame_free(&copy);
-        return;
-    }
-
+    bool dropped=false;
     {
-        std::scoped_lock lock(statusMutex_);
-        status_.width = frame->width;
-        status_.height = frame->height;
+        std::scoped_lock lock(frameMutex_);
+        dropped=pendingFrame_ && pendingFrame_->data[0];
+        if (dropped) av_frame_unref(pendingFrame_);
+        else if (!pendingFrame_) pendingFrame_=av_frame_alloc();
+        if (!pendingFrame_) return;
+        if (av_frame_ref(pendingFrame_,frame)<0) {
+            av_frame_free(&pendingFrame_);
+            return;
+        }
     }
-
-    std::scoped_lock lock(frameMutex_);
-    if (pendingFrame_ != nullptr) {
-        // The render thread never saw the previous frame; discard it.
-        av_frame_free(&pendingFrame_);
-        std::scoped_lock statusLock(statusMutex_);
-        status_.dropped++;
-    }
-    pendingFrame_ = copy;
+    liveWake().signal();
+    std::scoped_lock lock(statusMutex_);
+    status_.width=frame->width;
+    status_.height=frame->height;
+    if (dropped) ++status_.dropped;
 }
 
 bool StreamWorker::present(D3D11Context& gpu, VideoFrameTexture& texture) {
@@ -520,6 +512,7 @@ bool StreamWorker::present(D3D11Context& gpu, VideoFrameTexture& texture) {
 
     {
         std::scoped_lock lock(frameMutex_);
+        if (!pendingFrame_ || !pendingFrame_->data[0]) return false;
         frame = pendingFrame_;
         pendingFrame_ = nullptr;
     }
@@ -529,6 +522,12 @@ bool StreamWorker::present(D3D11Context& gpu, VideoFrameTexture& texture) {
     }
 
     const bool updated = texture.update(gpu, frame);
+    // Recycle the AVFrame header only. Release the decoder surface immediately.
+    av_frame_unref(frame);
+    {
+        std::scoped_lock lock(frameMutex_);
+        if (!pendingFrame_) std::swap(pendingFrame_,frame);
+    }
     av_frame_free(&frame);
     return updated;
 }

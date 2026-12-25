@@ -134,6 +134,14 @@ bool isDualLens(const std::string& model) {
            model == "mxiang.camera.c500os";
 }
 
+bool offersSecondLiveLens(const std::string& model) {
+    return isDualLens(model) || experimentalDualSd(model);
+}
+
+bool experimentalDualSd(const std::string& model) {
+    return model == "chuangmi.camera.072ae2" || model == "chuangmi.camera.075ae1";
+}
+
 uint32_t sdRecordingChannel(const std::string& model, const std::string& channel) {
     const bool secondary = !channel.empty() && channel != "0";
     if (!secondary) {
@@ -143,7 +151,8 @@ uint32_t sdRecordingChannel(const std::string& model, const std::string& channel
     // 10 is the one this firmware family uses. Anything else keeps channel 0
     // rather than inventing a number: a channel the camera does not record to
     // has an empty index, which reads as a card with nothing on it.
-    return isDualLens(model) ? 10 : 0;
+    // On the experimental models this is the first candidate only.
+    return offersSecondLiveLens(model) ? 10 : 0;
 }
 
 bool isCw300(const std::string& model) {
@@ -170,7 +179,7 @@ bool isPtz2kPro(const std::string& model) {
 }
 
 bool supportsSdPlayback(const std::string& model) {
-    return model.find("hlc8a") != std::string::npos ||
+    return experimentalDualSd(model) || model.find("hlc8a") != std::string::npos ||
            model.find("500dh") != std::string::npos ||
            model.find("cw501d") != std::string::npos ||
            model == "mxiang.camera.moc006" ||
@@ -223,6 +232,8 @@ bool hasMotor(const std::string& model) {
            // MISS 0x112 measured on the 2K Pro PTZ: operation 1 turns the view
            // left and 2 right, each answered 0x113 with the new angle.
            isPtz2kPro(model) ||
+           // C300 Dual: main lens moves. MISS movement still needs a hardware test.
+           model == "chuangmi.camera.072ae2" ||
            isC500(model) ||
            isCw700s(model) ||
            // Xiaomi identifies this as the motorized C302, but its MISS PTZ
@@ -240,7 +251,7 @@ bool CameraConfig::motorised() const {
     }
     // On a dual-lens model the motor turns the dome; the second lens is bolted
     // in place and pointing it is not something the camera can do.
-    return !isDualLens(model) || channel.empty() || channel == "0";
+    return !offersSecondLiveLens(model) || channel.empty() || channel == "0";
 }
 
 std::filesystem::path AppConfig::directory() {
@@ -346,6 +357,7 @@ AppConfig AppConfig::load(const std::filesystem::path& path) {
         config.uiFontSize = kDefaultUiFontSize;
     }
     config.uiChinese = root.value("ui_chinese", false);
+    config.uiSpanish = !config.uiChinese && root.value("ui_spanish", false);
     config.autoUpdateCheck = root.value("auto_update_check", true);
     config.liveViewZoom = root.value("live_view_zoom", 2.0f);
     if (!std::isfinite(config.liveViewZoom) || config.liveViewZoom < 1.0f) {
@@ -398,6 +410,7 @@ bool AppConfig::save(const std::filesystem::path& path) const {
     root["ui_font"] = uiFontName;
     root["ui_font_size"] = uiFontSize;
     root["ui_chinese"] = uiChinese;
+    root["ui_spanish"] = uiSpanish;
     root["auto_update_check"] = autoUpdateCheck;
     root["live_view_zoom"] = liveViewZoom;
 

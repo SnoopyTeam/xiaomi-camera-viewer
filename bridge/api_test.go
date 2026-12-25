@@ -92,6 +92,10 @@ func TestIsDualLensModel(t *testing.T) {
 		{"isa.camera.cw501d", true},
 		{"isa.camera.hlmax", true},
 		{"mxiang.camera.c500os", true},
+		{"chuangmi.camera.072ae2", true},
+		{"chuangmi.camera.075ae1", true},
+		{"chuangmi.camera.021a04", false},
+		{"chuangmi.camera.072ae2x", false},
 		{"vendor.camera.CW500", true},
 		{"isa.camera.hlc8a", false},
 		// CW700S uses two focal lengths for one hybrid-zoom view. Do not put it

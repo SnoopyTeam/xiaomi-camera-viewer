@@ -6,6 +6,7 @@
 #include <deque>
 #include <filesystem>
 #include <mutex>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -161,7 +162,7 @@ public:
     // Whether play() lands on the second asked for rather than on the start of
     // the clip covering it, which is what makes relative seeking worth offering.
     [[nodiscard]] bool seeksInClip() const {
-        return sdPlaybackQuirks(camera_.model).seeksInClip;
+        return usesFilePlayback() || sdPlaybackQuirks(camera_.model).seeksInClip;
     }
 
     // Plays from this many seconds after (or before, when negative) the moment
@@ -174,6 +175,13 @@ public:
     void pause();
     void resume();
     void togglePause();
+    bool canPair() const { return experimentalDualSd(camera_.model); }
+    bool paired() const { return canPair() && dualEnabled_.load(); }
+    void setPaired(bool enable);
+    VideoFrameTexture& otherTexture() { return otherTexture_; }
+
+    bool otherLoading() const { return otherLoading_.load(); }
+    bool otherFailed() const { return otherFailed_.load(); }
 
     // The playback rate: 1, or 4 and 16 on a camera whose quirks offer them.
     // Changing it while playing asks again from the moment on screen.
@@ -200,11 +208,23 @@ public:
         return speaker_.load(std::memory_order_acquire) != nullptr;
     }
 
-private:
+private: friend int testDualSync();
+    struct OtherFile {
+        SdClip clip;
+        std::filesystem::path path;
+        ~OtherFile() { std::error_code ec; if (!path.empty()) std::filesystem::remove(path,ec); }
+    };
+    struct PeerBatch {
+        std::mutex mutex;
+        std::vector<std::shared_ptr<OtherFile>> files;
+        std::atomic<bool> loading{true}, failed{false};
+    };
     struct FileJob {
         std::filesystem::path path;
         SdClip clip;
         size_t index = 0;
+        int64_t seekMs = 0;
+        std::shared_ptr<PeerBatch> batch = std::make_shared<PeerBatch>();
     };
 
     void run(D3D11Context* gpu);
@@ -243,7 +263,17 @@ private:
     [[nodiscard]] bool commandInterrupted();
     bool fetchRecordingFile(const SdClip& clip, uint32_t channel, std::filesystem::path& path,
                            std::string& error);
-    bool enqueueClip(size_t index, bool reportError);
+    bool enqueueClip(size_t index, bool reportError, FileJob& job, int64_t instant = 0);
+    void pairFiles(FileJob& job);
+    std::vector<SdClip> otherIndex_;
+    uint32_t otherChannel_ = 0;
+    bool indexTried_ = false;
+    std::atomic<bool> otherLoading_{false};
+    std::shared_ptr<OtherFile> cachedOther_;
+    std::atomic<bool> dualEnabled_{true}, filePaused_{false}, otherFailed_{false};
+    VideoFrameTexture otherTexture_;
+    AVFrame* pendingOther_ = nullptr;
+    bool clearOther_ = true;
     void runFilePlayback(int64_t instant);
     void abortFilePlayback();
     void clearFileQueue();
@@ -261,6 +291,7 @@ private:
     std::thread saveThread_;
     std::atomic<bool> running_{false};
     std::atomic<bool> stopping_{false};
+    std::atomic<uint32_t> storageChannel_{0};
 
     mutable std::mutex statusMutex_;
     Status status_;

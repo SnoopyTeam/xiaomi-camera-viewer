@@ -67,6 +67,13 @@ void aside(const char* text) {
 }
 
 void drawGettingStarted() {
+    if (i18n::spanish) {
+        paragraph("Inicia sesión con tu cuenta Mi y elige la misma región que en Xiaomi Home. Cierra la vista en directo del móvil si la cámara no admite varias conexiones.");
+        paragraph("Abre Gestionar cámaras, actualiza la lista y añade las cámaras a la cuadrícula. Haz doble clic en una vista para ampliarla o volver al mosaico.");
+        paragraph("En Archivo > Configuración puedes cambiar la escala, la fuente y la carpeta de grabaciones. El menú Idioma guarda tu elección para el próximo inicio.");
+        aside("Versión de prueba para C300 Dual y CW100 Dual. Los cambios de ajustes se envían a la cámara al instante.");
+        return;
+    }
     if (i18n::chinese) {
         paragraph("使用原本的米家帳號登入，伺服器地區必須與手機米家 App 一致；選錯地區時裝置清單會是空的，而不會顯示錯誤。");
         paragraph("開啟「管理攝影機」，按「更新帳號裝置」，將攝影機或各鏡頭加入監看。程式會自動開始串流並記住排列。");
@@ -109,6 +116,27 @@ void drawGettingStarted() {
 }
 
 void drawControls() {
+    if (i18n::spanish) {
+        ImGui::SeparatorText("En directo");
+        static constexpr std::array keys{
+            Binding{"Tab / Mayús+Tab", "Seleccionar la cámara siguiente o anterior"},
+            Binding{"Rueda del ratón", "Zoom de 1x a 8x sobre el puntero"},
+            Binding{"Arrastrar con el botón izquierdo", "Desplazar la imagen ampliada"},
+            Binding{"Doble clic", "Restablecer el zoom o, a 1x, alternar la vista individual"},
+            Binding{"Clic en miniatura bajo la microSD", "Mostrar u ocultar el directo junto a la grabación"},
+            Binding{"Flechas", "Mover la lente si el modelo admite el control del motor"},
+            Binding{"C", "Mostrar u ocultar los controles"},
+            Binding{"A", "Escuchar o silenciar la cámara"},
+            Binding{"R / Mayús+R", "Iniciar o detener la grabación de una cámara o de todas"},
+            Binding{"Botón derecho", "Mantener pulsado para ampliar la zona bajo el puntero"},
+            Binding{"Alt + arrastrar", "Reordenar la cuadrícula"},
+        };
+        bindings("##gridkeys", keys);
+        ImGui::SeparatorText("Reproducción y ventana");
+        bullet("Espacio pausa y reanuda. En un MKV, las flechas avanzan o retroceden cinco segundos. En la SD cambian de clip.");
+        bullet("Ctrl+O abre una grabación. Ctrl+S guarda los ajustes. F11 alterna la pantalla completa y F1 abre o cierra la ayuda.");
+        return;
+    }
     if (i18n::chinese) {
         ImGui::SeparatorText("即時監看");
         paragraph("Tab／Shift+Tab：切換鏡頭；F 或雙擊：放大單一鏡頭；Esc：返回多宮格；F11：全螢幕。");
@@ -179,7 +207,9 @@ void drawControls() {
 
     static constexpr std::array kGridMouse{
         Binding{"Left click a tile", "Select that camera or recording track"},
-        Binding{"Double-click a tile", "Show only that camera or track, and go back"},
+        Binding{"Mouse wheel / left drag", "Zoom around the pointer / pan the enlarged image"},
+        Binding{"Double-click a tile", "Reset zoom first, then toggle single view at 1x"},
+        Binding{"Click a live thumbnail", "Toggle live video beside SD playback"},
         Binding{"Alt + left-drag a tile", "Change its position in the grid; the order is saved and restored"},
         Binding{"Hold the right button", "Magnify the picture around the pointer"},
         Binding{"Move while holding it", "Pan around the magnified picture"},
@@ -218,6 +248,14 @@ void drawControls() {
 }
 
 void drawRecordingAndSound(App& app) {
+    if (i18n::spanish) {
+        paragraph("Pulsa R para guardar la transmisión seleccionada en un MKV local. Mayús+R guarda las vistas en directo en un solo archivo con varias pistas.");
+        paragraph("Solo se escucha una cámara a la vez. Pulsa A para cambiar la cámara activa y ajusta el volumen en el mezclador de Windows.");
+        paragraph("La tarjeta SD guarda las grabaciones de la propia cámara. En la Mi 360° 2K Pro puedes elegir día y hora, saltar diez segundos con Mayús y las flechas y reproducir a 1x, 4x o 16x. Las velocidades rápidas no incluyen sonido.");
+        aside("Consultar el espacio de la tarjeta y reproducir sus clips son funciones distintas. La reproducción desde la SD aún no está habilitada para las dos Dual de esta versión de prueba.");
+        if (ImGui::Button(i18n::tr("Open recordings folder"))) app.openRecordingsFolder();
+        return;
+    }
     if (i18n::chinese) {
         ImGui::SeparatorText("本機錄影");
         paragraph("按 R 或控制面板的「錄影」開始／停止；Shift+R 可將多鏡頭及聲音錄成同步 MKV。錄影資料夾可在偏好設定變更。");
@@ -272,9 +310,8 @@ void drawRecordingAndSound(App& app) {
               "the ones after it, in real time. Tick Sound to hear it as well. Hold the right "
               "button over the picture to magnify it, the same as on the live grid. Back to live, "
               "or Escape, closes the card and returns to the live grid.");
-    paragraph("Opening a card stops the live grid first, and leaving the screen brings it back. A "
-              "camera serves one peer-to-peer session comfortably, and a second one would only "
-              "argue with the first over the same link.");
+    paragraph("Opening a card pauses all lenses of that camera. Other live cameras appear below "
+              "the timeline. Back to live restores the paused views.");
 
     paragraph("A few of its habits are the camera's rules rather than this program's:");
     bullet("A clip can only be played from its own first second. Recording runs in clips of about "
@@ -326,6 +363,15 @@ void drawRecordingAndSound(App& app) {
 }
 
 void drawCameras() {
+    if (i18n::spanish) {
+        paragraph("En Gestionar cámaras puedes añadir o quitar vistas, elegir la calidad y cambiar el transporte. Usa el modo automático salvo que necesites forzar TCP.");
+        paragraph("En Ajustes de cámara elige el dispositivo y pulsa Actualizar para leer sus valores. Solo se muestran los ajustes reconocidos que devuelve la cámara.");
+        bullet("Comprueba los cambios en Xiaomi Home. Los interruptores se aplican de inmediato.");
+        bullet("C300 Dual y CW100 Dual (experimental): en Cámaras, pulsa Actualizar y añade la lente 2. Usa la distribución automática para ver todas las vistas. Comprueba que las dos imágenes son distintas. Si la segunda no funciona, quita solo su vista.");
+        bullet("C300 Dual: usa las flechas en la lente 1 para girar la cámara (experimental). La lente 2 y las dos lentes de la CW100 Dual son fijas.");
+        aside("Ambas vistas comparten los ajustes de la cámara. Esta prueba solo afecta al directo, no a la reproducción de la SD.");
+        return;
+    }
     if (i18n::chinese) {
         paragraph("「管理攝影機」可更新帳號裝置、加入或移除鏡頭，以及重新連線。每台可設定畫質與傳輸方式；通常使用自動，UDP 被封鎖時可試 TCP。");
         paragraph("「攝影機設定」依型號顯示其支援的夜視、人形追蹤、變焦、錄影及儲存相關項目。未支援的項目不會顯示。");
@@ -380,6 +426,15 @@ void drawCameras() {
 }
 
 void drawTroubleshooting(App& app) {
+    if (i18n::spanish) {
+        paragraph("Si faltan cámaras, comprueba la cuenta y la región de Xiaomi Home. Si no hay imagen, comprueba que el equipo y las cámaras se ven en la red local y cierra las demás vistas en directo.");
+        paragraph("Si falla una sola cámara, prueba a reconectarla o cambia el perfil de calidad. Si no se leen los ajustes, recopila un diagnóstico de ese modelo.");
+        if (ImGui::Button(i18n::tr("Open configuration folder"))) {
+            ::ShellExecuteW(nullptr, L"open", AppConfig::directory().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        }
+        if (ImGui::Button(i18n::tr("Open recordings folder"))) app.openRecordingsFolder();
+        return;
+    }
     if (i18n::chinese) {
         paragraph("無法連線時，先確認攝影機在線、電腦與攝影機同一子網路，並允許 Windows 防火牆的程式通訊。");
         paragraph("裝置清單為空：確認米家地區與帳號一致，重新整理清單。");
@@ -450,6 +505,15 @@ void drawTroubleshooting(App& app) {
 }
 
 void drawDiagnosticsHelp(App& app) {
+    if (i18n::spanish) {
+        paragraph("Inicia sesión y abre Ayuda > Diagnóstico de cámara. Actualiza la lista y selecciona el modelo exacto. Cierra el directo de Mi Home, detén la grabación de esa cámara y cierra la reproducción de la SD.");
+        paragraph("Pulsa Recopilar diagnóstico. La vista se pausará durante la prueba y se reanudará al terminar. El informe queda en este equipo.");
+        ImGui::BeginDisabled(!app.signedIn());
+        if (ImGui::Button(i18n::tr("Open camera diagnostics"))) app.openCameraDiagnostics();
+        ImGui::EndDisabled();
+        paragraph("Abre la carpeta, revisa cada archivo y completa owner-report.txt antes de volver a comprimirlo. El registro puede incluir otras cámaras y el catálogo de la SD puede revelar actividad. No compartas credenciales ni datos privados.");
+        return;
+    }
     if (i18n::chinese) {
         paragraph("從「說明 → 攝影機診斷」選取要測試的攝影機。勾選記憶卡影片索引可讀取儲存通道；不會下載影音或格式化記憶卡。");
         paragraph("診斷時會暫停該攝影機串流。輸出資料不會自動上傳；分享前請檢查並移除個人資訊。");
@@ -492,6 +556,22 @@ void drawDiagnosticsHelp(App& app) {
 }
 
 void drawAbout() {
+    if (i18n::spanish) {
+        ImGui::SeparatorText("Xiaomi Camera Viewer");
+        ImGui::Text("Versión %s (%s)", XV_VERSION, XV_ARCHITECTURE);
+        ImGui::TextWrapped("R11 · Zoom y vista simultánea · Base %s", XV_GIT_COMMIT);
+        ImGui::TextLinkOpenURL("Proyecto en GitHub", "https://github.com/lubos-hnanicek/xiaomi-camera-viewer");
+        bullet("Ctrl + Mayús + F5 vuelve a dibujar la ventana sin reconectar las cámaras.");
+        ImGui::SeparatorText("Privacidad");
+        paragraph("El vídeo y el audio viajan por la red local. El inicio de sesión, la lista de dispositivos y los ajustes de cámara usan los servidores de Xiaomi. El token de la cuenta se guarda cifrado con tu cuenta de Windows.");
+        paragraph("La búsqueda de actualizaciones consulta GitHub. Instalar la versión oficial puede sustituir las modificaciones locales.");
+        ImGui::SeparatorText("Créditos");
+        paragraph("El protocolo se basa en go2rtc de Alexey Khit, con licencia MIT. Consulta THIRD-PARTY-NOTICES.md para conocer las demás licencias.");
+        ImGui::TextLinkOpenURL("go2rtc", "https://github.com/AlexxIT/go2rtc");
+        ImGui::TextLinkOpenURL("Política de privacidad de Xiaomi", "https://privacy.mi.com/all/en_US");
+        aside("Proyecto independiente, sin afiliación ni soporte oficial de Xiaomi.");
+        return;
+    }
     if (i18n::chinese) paragraph("以下作者、授權與技術資訊保留英文原文。");
     ImGui::SeparatorText("Xiaomi Camera Viewer");
 

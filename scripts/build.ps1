@@ -177,7 +177,7 @@ if ($TestsOnly) {
     & $cmake --build $BuildDir --config $Configuration `
         --target recording_timeline_tests camera_channel_tests camera_diagnostics_tests `
             always_on_top_tests miot_model_tests program_installer_tests `
-            program_update_native_tests raw_video_capture_tests locale_tests --parallel $Jobs
+            program_update_native_tests raw_video_capture_tests locale_tests mosaic_tests video_zoom_tests panorama_tests live_render_tests tray_tests --parallel $Jobs
     if ($LASTEXITCODE -ne 0) { throw "Test build failed" }
 
     Write-Step "Running native tests"

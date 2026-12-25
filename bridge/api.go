@@ -535,7 +535,11 @@ func streamOpenResponse(s *stream.Session, vendor, host string, shared bool) []b
 
 func isDualLensModel(model string) bool {
 	model = strings.ToLower(model)
-	return strings.Contains(model, ".hlmax") ||
+	// Provisional live support. Start with one stream and only request
+	// videoquality2 when the owner adds the second tile.
+	return model == "chuangmi.camera.072ae2" ||
+		model == "chuangmi.camera.075ae1" ||
+		strings.Contains(model, ".hlmax") ||
 		strings.Contains(model, "500dh") ||
 		strings.Contains(model, "cw500") ||
 		strings.Contains(model, "cw501d") ||
@@ -617,21 +621,21 @@ func (l *lensList) UnmarshalJSON(data []byte) error {
 // handleStreamCommand runs an in-band command against a live session.
 func handleStreamCommand(s *stream.Session, request []byte) []byte {
 	var req struct {
-		Method    string `json:"method"`
-		Direction string `json:"direction"`
-		Body      string `json:"body"`
-		Cmd       uint32 `json:"cmd"`
-		Channel   byte   `json:"channel"`
-		Encrypt   *bool  `json:"encrypt"`
-		Envelope  *bool  `json:"envelope"`
-		Start     int64  `json:"start"`
-		End       int64  `json:"end"`
+		Method    string   `json:"method"`
+		Direction string   `json:"direction"`
+		Body      string   `json:"body"`
+		Cmd       uint32   `json:"cmd"`
+		Channel   byte     `json:"channel"`
+		Encrypt   *bool    `json:"encrypt"`
+		Envelope  *bool    `json:"envelope"`
+		Start     int64    `json:"start"`
+		End       int64    `json:"end"`
 		Lenses    lensList `json:"lenses"`
 		// Per-firmware playback options; see recordings.PlaybackOptions.
-		Offset           int64 `json:"offset"`
-		AutoSwitchToLive *bool `json:"autoswitchtolive"`
-		ResumeLive       bool  `json:"resume_live"`
-		Speed            int   `json:"speed"`
+		Offset           int64  `json:"offset"`
+		AutoSwitchToLive *bool  `json:"autoswitchtolive"`
+		ResumeLive       bool   `json:"resume_live"`
+		Speed            int    `json:"speed"`
 		Day              string `json:"day"`
 		Raw              bool   `json:"raw"`
 	}
@@ -647,6 +651,12 @@ func handleStreamCommand(s *stream.Session, request []byte) []byte {
 	// Slow by the standards of everything else here -- a full card's catalogue
 	// is around 170 kB reassembled from a couple of hundred pieces, and takes
 	// seconds -- so a caller on a UI thread will stall for as long as it takes.
+	case "recordings.other":
+		clips, err := s.OtherRecordings(uint32(req.Channel))
+		if err != nil {
+			return errResponse(err)
+		}
+		return okResponse(map[string]any{"clips": clips})
 	case "recordings.list":
 		clips, err := s.Recordings(uint32(req.Channel))
 		if err != nil {

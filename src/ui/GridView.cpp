@@ -1,4 +1,6 @@
+#include "render/TileFootprint.h"
 #include "ui/Views.h"
+#include "ui/VideoZoom.h"
 
 #include <imgui.h>
 #include <imgui_impl_dx11.h>
@@ -10,6 +12,8 @@
 #include "app/App.h"
 #include "app/Theme.h"
 #include "ui/Locale.h"
+#include "ui/CwPanorama.h"
+#include "ui/Mosaic.h"
 
 namespace xv {
 
@@ -61,17 +65,9 @@ std::string humanBytes(unsigned long long bytes) {
 
 namespace {
 
-struct LiveViewZoomState {
-    int tile = -1;
-    ImVec2 center = ImVec2(0.5f, 0.5f);
-};
 
 constexpr char kCameraTilePayload[] = "XiaomiViewerCameraTile";
 
-LiveViewZoomState& liveViewZoomState() {
-    static LiveViewZoomState state;
-    return state;
-}
 
 void useMipSampler(const ImDrawList*, const ImDrawCmd* command) {
     auto* renderState =
@@ -130,7 +126,15 @@ void letterbox(float boxWidth, float boxHeight, float contentWidth, float conten
     offset = ImVec2((boxWidth - size.x) * 0.5f, (boxHeight - size.y) * 0.5f);
 }
 
-void drawTile(App& app, size_t index, CameraStream& stream, ImVec2 size, bool focused) {
+CameraStream* cwPeer(App& app,const CameraConfig& c) {
+    if (wide::supported(c)) for (auto& s : app.streams()) {
+        if (s->config.did == c.did && (s->config.channel=="1") != (c.channel=="1") &&
+            s->worker && s->config.enabled) return s.get();
+    }
+    return nullptr;
+}
+
+void drawTile(App& app, size_t index, CameraStream& stream, ImVec2 size, bool focused, bool merged=false) {
     ImGui::PushID(static_cast<int>(index));
     const bool reorderEnabled = ImGui::GetIO().KeyAlt;
 
@@ -144,6 +148,9 @@ void drawTile(App& app, size_t index, CameraStream& stream, ImVec2 size, bool fo
         const ImVec2 tileOrigin = ImGui::GetCursorScreenPos();
         const ImVec2 available = ImGui::GetContentRegionAvail();
 
+        auto* peer=(merged || app.fullscreenTile()) ? cwPeer(app,stream.config) : nullptr;
+        bool panorama=peer && wide::settings(stream.config).enabled;
+        TileFootprint footprint(available.x*(panorama?.5f:1.f),available.y-26.f);
         // Pull whatever the decoder produced since the last frame.
         if (stream.worker) {
             stream.worker->present(app.gpu(), stream.texture);
@@ -154,9 +161,14 @@ void drawTile(App& app, size_t index, CameraStream& stream, ImVec2 size, bool fo
 
         constexpr float kFooterHeight = 26.0f;
         const float videoHeight = std::max(available.y - kFooterHeight, 1.0f);
-        bool zoomActive = false;
+        bool zoomActive = false, zoomReset = false;
 
-        if (stream.texture.ready()) {
+        if (panorama) peer->worker->present(app.gpu(),peer->texture);
+        if (panorama && stream.texture.ready() && peer->texture.ready() &&
+            status.state==StreamState::Streaming && peer->worker->status().state==StreamState::Streaming) {
+            wide::draw(app,stream.config,stream.texture,peer->texture,{available.x,videoHeight},
+                       true,zoomActive,zoomReset,useMipSampler);
+        } else if (stream.texture.ready()) {
             ImVec2 drawSize;
             ImVec2 offset;
             letterbox(available.x, videoHeight, static_cast<float>(stream.texture.width()),
@@ -164,56 +176,20 @@ void drawTile(App& app, size_t index, CameraStream& stream, ImVec2 size, bool fo
 
             const ImVec2 imageOrigin(tileOrigin.x + offset.x, tileOrigin.y + offset.y);
             const ImVec2 imageEnd(imageOrigin.x + drawSize.x, imageOrigin.y + drawSize.y);
-            const bool imageHovered = ImGui::IsMouseHoveringRect(imageOrigin, imageEnd);
-            ImGuiIO& io = ImGui::GetIO();
-            LiveViewZoomState& zoom = liveViewZoomState();
-
-            const float factor = app.config().liveViewZoom;
-            const float visibleSpan = 1.0f / factor;
-            const float halfSpan = visibleSpan * 0.5f;
-
-            if (imageHovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
-                app.setSelected(static_cast<int>(index));
-
-                if (factor > 1.0f) {
-                    zoom.tile = static_cast<int>(index);
-
-                    // Keep the point under the cursor in the same place when the
-                    // magnification starts, except where an image edge prevents it.
-                    const float pointerX =
-                        std::clamp((io.MousePos.x - imageOrigin.x) / drawSize.x, 0.0f, 1.0f);
-                    const float pointerY =
-                        std::clamp((io.MousePos.y - imageOrigin.y) / drawSize.y, 0.0f, 1.0f);
-                    zoom.center.x = pointerX + (0.5f - pointerX) * visibleSpan;
-                    zoom.center.y = pointerY + (0.5f - pointerY) * visibleSpan;
-                }
-            }
-
-            zoomActive = zoom.tile == static_cast<int>(index) &&
-                         ImGui::IsMouseDown(ImGuiMouseButton_Right);
-            if (zoomActive) {
-                // Dragging moves the picture with the mouse. Scaling by the UV
-                // span makes the movement feel the same at every zoom factor.
-                if (!ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
-                    zoom.center.x -= io.MouseDelta.x * visibleSpan / drawSize.x;
-                    zoom.center.y -= io.MouseDelta.y * visibleSpan / drawSize.y;
-                }
-                zoom.center.x = std::clamp(zoom.center.x, halfSpan, 1.0f - halfSpan);
-                zoom.center.y = std::clamp(zoom.center.y, halfSpan, 1.0f - halfSpan);
-            }
-
-            const ImVec2 uv0 = zoomActive
-                                   ? ImVec2(zoom.center.x - halfSpan, zoom.center.y - halfSpan)
-                                   : ImVec2(0.0f, 0.0f);
-            const ImVec2 uv1 = zoomActive
-                                   ? ImVec2(zoom.center.x + halfSpan, zoom.center.y + halfSpan)
-                                   : ImVec2(1.0f, 1.0f);
+            const bool imageHovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) &&
+                ImGui::IsMouseHoveringRect(imageOrigin, imageEnd);
+            if (imageHovered && ImGui::IsMouseClicked(1)) app.setSelected(static_cast<int>(index));
+            const auto crop = videoZoom("grid/" + stream.config.did + "/" + stream.config.channel,
+                imageOrigin, drawSize, app.config().liveViewZoom, imageHovered, zoomReset);
+            zoomActive = crop.scale > 1.f;
+            const ImVec2 uv0(crop.x, crop.y), uv1(crop.x + crop.span(), crop.y + crop.span());
 
             ImGui::SetCursorScreenPos(imageOrigin);
             ImDrawList* drawList = ImGui::GetWindowDrawList();
             drawList->AddCallback(useMipSampler, app.gpu().mipSampler());
             ImGui::Image(reinterpret_cast<ImTextureID>(stream.texture.view()), drawSize, uv0, uv1);
             drawList->AddCallback(ImGui::GetPlatformIO().DrawCallback_ResetRenderState, nullptr);
+            zoomBadge(imageOrigin, crop.scale);
         } else {
             const char* note = !stream.config.enabled ? i18n::tr("Disabled")
                                : status.state == StreamState::Failed
@@ -236,7 +212,7 @@ void drawTile(App& app, size_t index, CameraStream& stream, ImVec2 size, bool fo
         if (ImGui::IsItemClicked()) {
             app.setSelected(static_cast<int>(index));
         }
-        if (ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+        if (!zoomReset && ImGui::IsItemHovered() && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
             app.setSelected(static_cast<int>(index));
             app.setFullscreenTile(!app.fullscreenTile());
         }
@@ -250,7 +226,9 @@ void drawTile(App& app, size_t index, CameraStream& stream, ImVec2 size, bool fo
         // Footer: name on the left, live state and resolution on the right.
         ImGui::SetCursorScreenPos(ImVec2(tileOrigin.x + 8.0f, tileOrigin.y + videoHeight + 4.0f));
         ImGui::BeginGroup();
-        ui::statusBadge(stream.config.label().c_str(), static_cast<int>(status.state));
+        const auto label = panorama ? std::string(i18n::spanish ? "CW100 Dual · Panorámica" : "CW100 Dual · Panorama")
+                                    : stream.config.label();
+        ui::statusBadge(label.c_str(), static_cast<int>(status.state));
         ImGui::EndGroup();
 
         std::string detail;
@@ -281,6 +259,12 @@ void drawTile(App& app, size_t index, CameraStream& stream, ImVec2 size, bool fo
             recording = recording.empty() ? all : std::format("{}  {}", recording, all);
         }
 
+        if (panorama) {
+            const auto ps=peer->worker->status();
+            if (ps.recording || app.globallyRecording(*peer))
+                recording += peer->config.channel=="1" ? "  REC L2" : "  REC L1";
+            if (ps.audible) detail = "AUDIO " + detail;
+        }
         const char* audible = status.audible ? i18n::tr("AUDIO") : "";
 
         if (!detail.empty() || !recording.empty() || status.audible) {
@@ -349,7 +333,7 @@ void drawTile(App& app, size_t index, CameraStream& stream, ImVec2 size, bool fo
 // drawn, and selecting a camera nobody can see would leave the pad pointing at
 // nothing. In the focused view every camera is reachable, because the selected
 // one is the one being shown.
-void handleKeys(App& app, size_t reachable) {
+void handleKeys(App& app, const std::vector<mosaic::Tile>& tiles, int reachable) {
     ImGuiIO& io = ImGui::GetIO();
 
     // A field collecting keystrokes, or an open dropdown, is a better claim on
@@ -380,14 +364,7 @@ void handleKeys(App& app, size_t reachable) {
     // Tab moves to the next camera, shift-Tab to the previous one, both wrapping
     // around. Nothing to move to is not worth acting on.
     if (ImGui::IsKeyPressed(ImGuiKey_Tab) && reachable > 1) {
-        const int count = static_cast<int>(reachable);
-        int next = selected + (io.KeyShift ? -1 : 1);
-        if (next < 0) {
-            next = count - 1;
-        } else if (next >= count) {
-            next = 0;
-        }
-        app.setSelected(next);
+        app.setSelected(mosaic::cycle(tiles,reachable,selected,io.KeyShift));
     }
 
     // The arrow keys point the selected camera, the same hold-to-move way the
@@ -471,6 +448,14 @@ void drawToolbar(App& app) {
         ImGui::Dummy(ImVec2(12, 0));
         ImGui::SameLine();
 
+        const int chosen=app.selected();
+        if (chosen>=0 && size_t(chosen)<app.streams().size()) {
+            const auto& c=app.streams()[chosen]->config;
+            if (cwPeer(app,c)) {
+                wide::controls(c);
+                ImGui::SameLine();
+            }
+        }
         const GlobalRecorder::Status global = app.globalRecordingStatus();
         const bool globalBusy = app.globalRecordingActive();
         ImGui::BeginDisabled(!globalBusy && !app.globalRecordingAvailable());
@@ -523,12 +508,6 @@ void drawGridView(App& app) {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12, 12));
     ImGui::BeginChild("##gridroot", ImVec2(0, 0), ImGuiChildFlags_None);
 
-    // A fresh press starts with no owner; the tile under it may claim the zoom
-    // below. This also clears stale state after leaving and returning to the grid.
-    if (!ImGui::IsMouseDown(ImGuiMouseButton_Right) ||
-        ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
-        liveViewZoomState().tile = -1;
-    }
 
     // The toolbar has nowhere useful to go once the window itself has no menu
     // bar either, so fullscreen drops it too rather than leaving one lone bar
@@ -557,41 +536,55 @@ void drawGridView(App& app) {
     int rows = 1;
     gridDimensions(app.config().layout, streams.size(), columns, rows);
 
-    // With a fixed layout the grid may not hold everything; paging would be
-    // overkill, so extra cameras simply fall outside the chosen layout and the
-    // user picks a larger one.
-    const size_t visible = std::min(streams.size(), static_cast<size_t>(columns) * rows);
-
-    // Before anything is drawn, so a camera picked with Tab is the one this frame
-    // highlights rather than the next one.
-    handleKeys(app, app.fullscreenTile() ? streams.size() : visible);
-
-    const int selected = app.selected();
-    const ImVec2 available = ImGui::GetContentRegionAvail();
-
+    std::vector<int> pairs(streams.size(),-1);
+    for (int i=0;i<int(streams.size());++i) {
+        auto& current=*streams[i];
+        if (!wide::supported(current.config) || !current.config.enabled || !current.worker ||
+            !wide::settings(current.config).enabled ||
+            current.worker->status().state!=StreamState::Streaming) continue;
+        auto* peer=cwPeer(app,current.config);
+        if (!peer || peer->worker->status().state!=StreamState::Streaming) continue;
+        for (int j=0;j<int(streams.size());++j)
+            if (streams[j].get()==peer) { pairs[i]=j; break; }
+    }
+    const auto tiles=mosaic::pack(pairs,columns);
+    if (app.config().layout==GridLayout::Auto) rows=tiles.back().row+1;
+    const int visible=int(std::count_if(tiles.begin(),tiles.end(),[&](auto& t){return t.row<rows;}));
+    if (!app.fullscreenTile() && std::none_of(tiles.begin(),tiles.begin()+visible,
+        [&](auto& t){return t.contains(app.selected());})) app.setSelected(tiles.front().index);
+    handleKeys(app,tiles,app.fullscreenTile()?int(tiles.size()):visible);
+    const int selected=app.selected();
+    const ImVec2 available=ImGui::GetContentRegionAvail();
+    static double focusSince=-1;
+    static int lastFocus=-1;
     if (app.fullscreenTile()) {
-        drawTile(app, static_cast<size_t>(selected), *streams[static_cast<size_t>(selected)],
-                 available, true);
+        if (lastFocus!=selected) { lastFocus=selected; focusSince=ImGui::GetTime(); }
+        if (ImGui::GetTime()-focusSince>3.0) {
+            // Release only presentation surfaces. Workers and recorders continue.
+            for (int i=0;i<int(streams.size());++i)
+                if (i!=selected && i!=pairs[selected] && streams[i]->texture.ready())
+                    streams[i]->texture.reset();
+        }
+        drawTile(app,selected,*streams[selected],available,true);
         ImGui::EndChild();
         ImGui::PopStyleVar();
         return;
     }
-
-    const float spacing = ImGui::GetStyle().ItemSpacing.x;
-    const float tileWidth = (available.x - spacing * (columns - 1)) / columns;
-    const float tileHeight = (available.y - spacing * (rows - 1)) / rows;
-
-    for (size_t i = 0; i < visible; ++i) {
-        if (i % static_cast<size_t>(columns) != 0) {
-            ImGui::SameLine();
-        }
-        drawTile(app, i, *streams[i], ImVec2(tileWidth, tileHeight),
-                 static_cast<int>(i) == selected);
+    lastFocus=-1;
+    const auto gap=ImGui::GetStyle().ItemSpacing;
+    const float w=std::max(1.f,(available.x-gap.x*(columns-1))/columns);
+    const float h=std::max(1.f,(available.y-gap.y*(rows-1))/rows);
+    const auto origin=ImGui::GetCursorPos();
+    for (int i=0;i<visible;++i) {
+        const auto& t=tiles[i];
+        const int index=t.contains(selected)?selected:t.index;
+        ImGui::SetCursorPos({origin.x+t.column*(w+gap.x),origin.y+t.row*(h+gap.y)});
+        drawTile(app,index,*streams[index],{t.width*w+(t.width-1)*gap.x,h},
+                 t.contains(selected),t.peer>=0);
     }
-
-    if (visible < streams.size()) {
-        ImGui::TextColored(theme::kPending, i18n::tr("%zu more camera(s) do not fit this layout."),
-                           streams.size() - visible);
+    if (visible<int(tiles.size())) {
+        ImGui::TextColored(theme::kPending,i18n::tr("%zu more camera(s) do not fit this layout."),
+                           tiles.size()-visible);
     }
 
     ImGui::EndChild();
