@@ -1,4 +1,6 @@
 #include "ui/Views.h"
+#include "ui/VideoZoom.h"
+#include "media/SdIndex.h"
 
 #include <imgui.h>
 #include <imgui_impl_dx11.h>
@@ -7,6 +9,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <exception>
 #include <format>
 #include <string>
@@ -15,6 +18,8 @@
 
 #include "app/App.h"
 #include "app/Theme.h"
+#include "ui/Locale.h"
+#include "ui/CwPanorama.h"
 
 namespace xv {
 namespace {
@@ -67,7 +72,7 @@ private:
 std::string formatLocal(int64_t localSeconds, const char* pattern) {
     const auto point = std::chrono::sys_seconds{std::chrono::seconds{localSeconds}};
     if (std::string_view(pattern) == "date") {
-        return std::format("{:%a %d %b %Y}", point);
+        return std::format("{:%Y/%m/%d}", point);
     }
     if (std::string_view(pattern) == "hour") {
         return std::format("{:%H:00}", point);
@@ -91,6 +96,8 @@ int64_t floorTo(int64_t value, int64_t unit) {
 struct Hour {
     int64_t localStart = 0;
     std::vector<size_t> clips;
+    // Clips in the hour that hold a detection, by either index.
+    size_t events = 0;
 };
 
 struct Day {
@@ -105,6 +112,9 @@ struct Browser {
     // cameras can hold the same number, and the browser would then still be
     // showing the first camera's days after the second one was opened.
     uint64_t version = 0;
+    // Which event kinds the clips carry. These arrive after the catalogue and
+    // refresh the labels without resetting what is picked.
+    uint64_t eventsVersion = 0;
 
     std::vector<SdClip> clips;
     std::vector<Day> days;
@@ -122,6 +132,19 @@ struct Browser {
 Browser& browser() {
     static Browser state;
     return state;
+}
+
+const char* sdMessage(const std::string& message) {
+    if (message.starts_with("CS2-04")) {
+        return i18n::spanish ? "CS2-04: el relay no responde; indice aun no consultado."
+                             : "CS2-04: no relay greeting; index not reached.";
+    }
+    if (message == "No clips found for lens 2 (SD channels 10 and 1). Check lens 1." ||
+        emptySdIndex(false, false, message)) {
+        return i18n::spanish ? "Sin microSD o sin grabaciones legibles en esta lente."
+                             : "No microSD card or no readable recordings for this lens.";
+    }
+    return message.c_str();
 }
 
 void rebuild(Browser& state, SdPlayer& player) {
@@ -146,6 +169,9 @@ void rebuild(Browser& state, SdPlayer& player) {
             current.hours.push_back(Hour{hour, {}});
         }
         current.hours.back().clips.push_back(i);
+        if (state.clips[i].hasEvent()) {
+            current.hours.back().events++;
+        }
         current.clips++;
     }
 
@@ -169,22 +195,80 @@ void syncBrowser(App& app) {
     SdPlayer& player = app.sdPlayer();
 
     const uint64_t version = player.catalogueVersion();
-    if (state.version == version) {
+    const uint64_t eventsVersion = player.eventsVersion();
+    if (state.version != version) {
+        state.version = version;
+        state.eventsVersion = eventsVersion;
+        rebuild(state, player);
+        return;
+    }
+    if (state.eventsVersion == eventsVersion) {
         return;
     }
 
-    state.version = version;
-    rebuild(state, player);
+    // Same catalogue, new kinds: the clips keep their places, so only the
+    // labels and the per-hour counts change.
+    state.eventsVersion = eventsVersion;
+    std::vector<SdClip> clips = player.clips();
+    if (clips.size() != state.clips.size()) {
+        rebuild(state, player);
+        return;
+    }
+    state.clips = std::move(clips);
+    for (Day& day : state.days) {
+        for (Hour& hour : day.hours) {
+            hour.events = 0;
+            for (const size_t index : hour.clips) {
+                if (state.clips[index].hasEvent()) {
+                    hour.events++;
+                }
+            }
+        }
+    }
+}
+
+// How a detection is named and coloured in the clip list. The colours are
+// Mi Home's own, so the two read alike side by side.
+struct KindLabel {
+    const char* text = nullptr;
+    ImVec4 color;
+};
+
+ImVec4 hexColor(uint32_t rgb) {
+    return ImVec4(((rgb >> 16) & 0xFF) / 255.0f, ((rgb >> 8) & 0xFF) / 255.0f,
+                  (rgb & 0xFF) / 255.0f, 1.0f);
+}
+
+KindLabel kindLabel(const SdClip& clip) {
+    switch (clip.kind) {
+    case kSdKindMotion: return {i18n::tr("Motion"), hexColor(0xFDC541)};
+    case kSdKindPerson: return {i18n::tr("Person moving"), hexColor(0x44CECA)};
+    case kSdKindCat:
+    case kSdKindDog: return {i18n::tr("Pet"), hexColor(0x75DF6E)};
+    case kSdKindFace: return {i18n::tr("Face"), hexColor(0x2DB0FF)};
+    case kSdKindKnownFace: return {i18n::tr("Known face"), hexColor(0x2DB0FF)};
+    case kSdKindBabyCry: return {i18n::tr("Baby crying"), hexColor(0x9B91FF)};
+    case kSdKindCalling: return {i18n::tr("Call"), hexColor(0x6395FF)};
+    case kSdKindAbnormalSound:
+    case kSdKindLoudSound: return {i18n::tr("Abnormal sound"), hexColor(0xF29E60)};
+    case kSdKindNone:
+        if (!clip.event) {
+            return {};
+        }
+        [[fallthrough]];
+    default: return {i18n::tr("Event"), theme::kAccent};
+    }
 }
 
 const char* stateLabel(const SdPlayer::Status& status) {
     switch (status.state) {
-    case SdState::Idle: return "Idle";
-    case SdState::Connecting: return "Connecting";
-    case SdState::Loading: return "Reading card";
-    case SdState::Ready: return status.filePlayback ? "Ready" : "Live";
-    case SdState::Playing: return "Playing";
-    case SdState::Failed: return "Failed";
+    case SdState::Idle: return i18n::tr("Idle");
+    case SdState::Connecting: return i18n::tr("Connecting");
+    case SdState::Loading: return i18n::tr("Reading card");
+    case SdState::Ready: return status.filePlayback ? i18n::tr("Ready") : i18n::tr("Live");
+    case SdState::Playing: return i18n::tr("Playing");
+    case SdState::Paused: return i18n::tr("Paused");
+    case SdState::Failed: return i18n::tr("Failed");
     }
     return "";
 }
@@ -192,6 +276,7 @@ const char* stateLabel(const SdPlayer::Status& status) {
 ImVec4 stateColor(SdState state) {
     switch (state) {
     case SdState::Playing: return theme::kAccent;
+    case SdState::Paused: return theme::kPending;
     case SdState::Ready: return theme::kLive;
     case SdState::Failed: return theme::kFailed;
     default: return theme::kPending;
@@ -211,16 +296,36 @@ void drawToolbar(App& app) {
         ImGui::TextColored(stateColor(status.state), "%s", stateLabel(status));
         ImGui::SameLine();
 
-        ImGui::BeginDisabled(status.state == SdState::Connecting);
-        if (ImGui::Button("Back to live")) {
+        // Reconnecting can take a while; leaving must not wait for it.
+        ImGui::BeginDisabled(status.state == SdState::Connecting && status.clips == 0);
+        if (ImGui::Button(i18n::tr("Back to live"))) {
             app.closeSdPlayback();
         }
         ImGui::EndDisabled();
-        ImGui::SetItemTooltip("Closes the card and returns to the live grid.");
+        ImGui::SetItemTooltip(i18n::tr("Closes the card and returns to the live grid."));
         ImGui::SameLine();
 
+        if (player.canPair()) {
+            bool dual = player.paired();
+            ImGui::BeginDisabled(player.remoteSD() && (status.state != SdState::Ready || status.saving || status.lensProbeBusy));
+            if (ImGui::Checkbox(player.remoteSD() ? (i18n::spanish ? "Ambas lentes (prueba CS2)" : "Both lenses (CS2 test)") : (i18n::spanish ? "Ambas lentes" : "Both lenses"), &dual))
+                player.setPaired(dual);
+            ImGui::EndDisabled();
+            ImGui::SetItemTooltip("%s", player.remoteSD()
+                ? (i18n::spanish ? "La lente principal controla el tiempo y audio; la segunda lente puede tener huecos." : "Primary controls time and audio; peer lens may have gaps.")
+                : (i18n::spanish ? "La lente seleccionada controla la hora y el audio." : "The selected lens controls time and sound."));
+            ImGui::SameLine();
+        }
+        if (player.paired() && wide::supported(player.camera())) {
+            wide::controls(player.camera());
+            ImGui::SameLine();
+        }
+        if (player.remoteSD()) {
+            ImGui::TextColored(theme::kAccent, "%s", player.remoteSecondarySD() ? (i18n::spanish ? "MicroSD CS2 lente 2 (experimental)" : "CS2 SD lens 2 (experimental)") : (i18n::spanish ? "MicroSD CS2 (experimental)" : "CS2 SD (experimental)"));
+            ImGui::SameLine();
+        }
         bool audible = status.audible;
-        if (ImGui::Checkbox("Sound", &audible)) {
+        if (ImGui::Checkbox(i18n::tr("Sound"), &audible)) {
             app.toggleSdListening();
         }
         ImGui::SameLine();
@@ -231,28 +336,132 @@ void drawToolbar(App& app) {
             LocalClock clock;
             ImGui::TextColored(theme::kAccent, "%s",
                                formatLocal(clock.toLocal(status.position), "full").c_str());
-        } else if (status.state == SdState::Playing && !status.message.empty()) {
-            ImGui::TextDisabled("%s", status.message.c_str());
+        } else if ((status.state == SdState::Playing || status.state == SdState::Connecting) && !status.message.empty()) {
+            ImGui::TextDisabled("%s", sdMessage(status.message));
         } else if (status.clips > 0) {
             LocalClock clock;
-            ImGui::TextDisabled("%zu clips, %s to %s", status.clips,
+            ImGui::TextDisabled(i18n::tr("%zu clips, %s to %s"), status.clips,
                                 formatLocal(clock.toLocal(status.oldest), "full").c_str(),
                                 formatLocal(clock.toLocal(status.newest), "full").c_str());
         } else {
-            ImGui::TextDisabled("%s", status.message.c_str());
+            ImGui::TextDisabled("%s", sdMessage(status.message));
         }
 
-        if (!status.saveMessage.empty()) {
+        if (player.remoteSD() && player.paired()) {
+            ImGui::TextDisabled("%s", i18n::spanish ? "Inicios distintos de lente 2; audio de lente 1." : "Distinct lens 2 starts only; lens 1 audio.");
             ImGui::SameLine();
-            ImGui::TextDisabled("%s", status.saveMessage.c_str());
+            ImGui::BeginDisabled(status.state != SdState::Ready || status.saving || status.lensProbeBusy);
+            int offset = player.peerOffsetMs();
+            ImGui::SetNextItemWidth(125.0f);
+            if (ImGui::InputInt(i18n::spanish ? "Desfase lente 2 (ms)" : "Lens 2 offset (ms)", &offset, 100, 500))
+                player.setPeerOffsetMs(offset);
+            ImGui::EndDisabled();
+            ImGui::SetItemTooltip("%s", i18n::spanish ? "De -3000 a +3000 ms. Positivo adelanta lente 2; se aplica al iniciar el clip." : "-3000 to +3000 ms. Positive advances lens 2; applies at clip start.");
+        }
+        if (player.remoteSecondarySD()) {
+            ImGui::TextDisabled("%s", i18n::spanish ? "Lente 2: solo clips con inicios distintos de la lente principal." : "Lens 2: only clips with starts distinct from the primary lens.");
+        }
+        if (player.remoteSD()) {
+            bool continuous = player.continuous();
+            ImGui::BeginDisabled(status.state != SdState::Ready && status.state != SdState::Failed);
+            if (ImGui::Checkbox(i18n::spanish ? "Reproduccion continua" : "Continuous playback", &continuous))
+                player.setContinuous(continuous);
+            ImGui::EndDisabled();
+            ImGui::SetItemTooltip("%s", i18n::spanish ? "Precarga un clip; se aplica al iniciar la reproduccion." : "Prefetch one clip; applies when playback starts.");
+            ImGui::SameLine();
+            ImGui::BeginDisabled(status.saving || status.lensProbeBusy || (status.position <= 0 && status.requested <= 0));
+            if (ImGui::Button(i18n::spanish ? "Guardar clip actual" : "Save current clip")) {
+                const int64_t at = status.position > 0 ? status.position : status.requested;
+                const auto clips = player.clips();
+                const auto it = std::upper_bound(clips.begin(), clips.end(), at,
+                    [](int64_t t, const SdClip& c) { return t < c.start; });
+                if (it != clips.begin()) {
+                    const auto& clip = *std::prev(it);
+                    if (at < clip.end()) player.saveClips({clip}, app.config().recordingsDirectory());
+                }
+            }
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            if (player.paired()) {
+                ImGui::BeginDisabled(!player.canSaveBoth());
+                if (ImGui::Button(i18n::spanish ? "Guardar ambas lentes" : "Save both lenses"))
+                    player.saveBothCurrent(app.config().recordingsDirectory());
+                ImGui::EndDisabled();
+                ImGui::SetItemTooltip("%s", i18n::spanish ? "MP4 originales independientes: lente 1 y clips disponibles de lente 2." : "Independent original MP4s: lens 1 and available lens 2 clips.");
+                ImGui::SameLine();
+            }
+            if (ImGui::Button(i18n::spanish ? "Abrir grabaciones" : "Open recordings")) app.openRecordingsFolder();
+            if (player.canProbeLens2()) {
+                ImGui::SameLine();
+                ImGui::BeginDisabled(status.state != SdState::Ready || status.saving || status.lensProbeBusy);
+                if (ImGui::Button(i18n::spanish ? "Probar indice lente 2" : "Test lens 2 index")) player.probeLens2();
+                ImGui::EndDisabled();
+                if (!status.lensProbeMessage.empty()) ImGui::TextDisabled("%s", status.lensProbeMessage.c_str());
+            }
+        }
+        if (!status.saveMessage.empty()) {
+            ImGui::TextColored(status.saveFailed ? theme::kFailed : theme::kAccent,
+                i18n::spanish ? "Descargas: %zu / %zu | Fallos: %zu" : "Downloads: %zu / %zu | Failed: %zu",
+                status.saveDone - status.saveFailed, status.saveTotal, status.saveFailed);
         }
 
         if (!status.error.empty()) {
-            ImGui::TextColored(theme::kFailed, "%s", status.error.c_str());
+            ImGui::TextColored(theme::kFailed, "%s", sdMessage(status.error));
         }
     }
     ImGui::EndChild();
     ImGui::PopStyleVar();
+}
+
+// How tall the day and hour lists are. Dragged by the bars under them; zero
+// means not yet sized, so the first frame picks a default from the font.
+struct BrowserLayout {
+    float days = 0.0f;
+    float hours = 0.0f;
+    // Hours are kept newest first; this only changes the order they are shown
+    // in, so what is picked stays picked when it is flipped.
+    bool hoursOldestFirst = false;
+    // Clips within an hour are kept oldest first; the same display-only flip.
+    bool clipsNewestFirst = false;
+};
+
+// A small button at the right end of a list's label that flips its order.
+void orderToggle(const char* id, float rowRight, bool& flipped, bool flippedIsOldestFirst,
+                 const char* tooltip) {
+    const bool oldestFirst = flippedIsOldestFirst ? flipped : !flipped;
+    const char* order = oldestFirst ? i18n::tr("Oldest first") : i18n::tr("Newest first");
+    const std::string label = std::format("{}##{}", order, id);
+    const float width = ImGui::CalcTextSize(order).x + ImGui::GetStyle().FramePadding.x * 2.0f;
+    ImGui::SameLine();
+    ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX(), rowRight - width));
+    if (ImGui::SmallButton(label.c_str())) {
+        flipped = !flipped;
+    }
+    ImGui::SetItemTooltip("%s", tooltip);
+}
+
+BrowserLayout& browserLayout() {
+    static BrowserLayout layout;
+    return layout;
+}
+
+// A thin bar under a list that drags the list's height.
+void heightSplitter(const char* id, float& height, float minHeight, float maxHeight) {
+    ImGui::InvisibleButton(id, ImVec2(std::max(ImGui::GetContentRegionAvail().x, 1.0f), 6.0f));
+    const bool hot = ImGui::IsItemHovered() || ImGui::IsItemActive();
+    if (hot) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
+    }
+    const ImVec2 a = ImGui::GetItemRectMin();
+    const ImVec2 b = ImGui::GetItemRectMax();
+    const float y = (a.y + b.y) * 0.5f;
+    ImGui::GetWindowDrawList()->AddLine(
+        ImVec2(a.x, y), ImVec2(b.x, y),
+        ImGui::GetColorU32(hot ? ImGuiCol_SeparatorHovered : ImGuiCol_Separator), hot ? 2.0f : 1.0f);
+    if (ImGui::IsItemActive()) {
+        height += ImGui::GetIO().MouseDelta.y;
+    }
+    height = std::clamp(height, minHeight, std::max(minHeight, maxHeight));
 }
 
 // The three-step chooser. Returns the instant to play, or zero.
@@ -264,15 +473,29 @@ int64_t drawBrowser(App& app, float height) {
 
     if (ImGui::BeginChild("##sd-browser", ImVec2(280, height), ImGuiChildFlags_Borders)) {
         if (state.days.empty()) {
-            ui::centeredNote(status.state == SdState::Loading ? "Reading the card..."
-                                                             : "Nothing on the card",
+            ui::centeredNote(status.state == SdState::Failed ? (i18n::spanish ? "Índice no disponible" : "Index unavailable")
+                                                             : i18n::tr("Reading the card..."),
                              ImGui::GetContentRegionAvail().x, 80.0f);
             ImGui::EndChild();
             return 0;
         }
 
-        ImGui::TextDisabled("Day");
-        if (ImGui::BeginListBox("##sd-days", ImVec2(-FLT_MIN, 140))) {
+        // Rows, not pixels, so the defaults follow the font size.
+        BrowserLayout& layout = browserLayout();
+        const float row = ImGui::GetTextLineHeightWithSpacing();
+        const float listPad = ImGui::GetStyle().FramePadding.y * 2.0f;
+        const float minList = row * 3.0f + listPad;
+        // The clip list keeps at least this much, below a label and a bar.
+        const float clipReserve = row * 5.0f + listPad + ImGui::GetTextLineHeightWithSpacing() + 8.0f;
+        if (layout.days <= 0.0f) {
+            layout.days = row * 5.0f + listPad;
+        }
+        if (layout.hours <= 0.0f) {
+            layout.hours = row * 12.0f + listPad;
+        }
+
+        ImGui::TextDisabled(i18n::tr("Day"));
+        if (ImGui::BeginListBox("##sd-days", ImVec2(-FLT_MIN, layout.days))) {
             for (int i = 0; i < static_cast<int>(state.days.size()); ++i) {
                 const Day& day = state.days[static_cast<size_t>(i)];
                 const std::string label = std::format("{}  ({})", day.label, day.clips);
@@ -283,6 +506,9 @@ int64_t drawBrowser(App& app, float height) {
             }
             ImGui::EndListBox();
         }
+        heightSplitter("##sd-days-split", layout.days, minList,
+                       ImGui::GetContentRegionAvail().y - minList - clipReserve -
+                           ImGui::GetTextLineHeightWithSpacing() - 8.0f);
 
         if (state.day < 0 || state.day >= static_cast<int>(state.days.size())) {
             ImGui::EndChild();
@@ -290,19 +516,33 @@ int64_t drawBrowser(App& app, float height) {
         }
         const Day& day = state.days[static_cast<size_t>(state.day)];
 
-        ImGui::TextDisabled("Hour");
-        if (ImGui::BeginListBox("##sd-hours", ImVec2(-FLT_MIN, 140))) {
-            for (int i = 0; i < static_cast<int>(day.hours.size()); ++i) {
+        const float rowRight = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled(i18n::tr("Hour"));
+        orderToggle("sd-hours-order", rowRight, layout.hoursOldestFirst, true,
+                    i18n::tr("Click to reverse the order of the hours."));
+        // Never taller than the clip list leaves room for.
+        layout.hours = std::clamp(layout.hours, minList,
+                                  std::max(minList, ImGui::GetContentRegionAvail().y - clipReserve));
+        if (ImGui::BeginListBox("##sd-hours", ImVec2(-FLT_MIN, layout.hours))) {
+            const int count = static_cast<int>(day.hours.size());
+            for (int shown = 0; shown < count; ++shown) {
+                const int i = layout.hoursOldestFirst ? count - 1 - shown : shown;
                 const Hour& hour = day.hours[static_cast<size_t>(i)];
-                const std::string label = std::format("{}  ({})",
-                                                      formatLocal(hour.localStart, "hour"),
-                                                      hour.clips.size());
+                std::string label = std::format("{}  ({})", formatLocal(hour.localStart, "hour"),
+                                                hour.clips.size());
+                if (hour.events > 0) {
+                    label += i18n::chinese ? std::format("  事件 {}", hour.events)
+                                           : i18n::spanish ? std::format("  {} eventos", hour.events) : std::format("  {} events", hour.events);
+                }
                 if (ImGui::Selectable(label.c_str(), state.hour == i)) {
                     state.hour = i;
                 }
             }
             ImGui::EndListBox();
         }
+        heightSplitter("##sd-hours-split", layout.hours, minList,
+                       layout.hours + ImGui::GetContentRegionAvail().y - clipReserve + 8.0f);
 
         if (state.hour < 0 || state.hour >= static_cast<int>(day.hours.size())) {
             ImGui::EndChild();
@@ -310,21 +550,30 @@ int64_t drawBrowser(App& app, float height) {
         }
         const Hour& hour = day.hours[static_cast<size_t>(state.hour)];
 
-        ImGui::TextDisabled("Clip");
+        const float clipRowRight = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x;
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled(i18n::tr("Clip"));
+        orderToggle("sd-clips-order", clipRowRight, layout.clipsNewestFirst, false,
+                    i18n::tr("Click to reverse the order of the clips."));
         if (ImGui::BeginListBox("##sd-clips", ImVec2(-FLT_MIN, -FLT_MIN))) {
             LocalClock clock;
             bool openMenu = false;
-            for (const size_t index : hour.clips) {
+            const size_t clipCount = hour.clips.size();
+            for (size_t clipRow = 0; clipRow < clipCount; ++clipRow) {
+                const size_t index =
+                    hour.clips[layout.clipsNewestFirst ? clipCount - 1 - clipRow : clipRow];
                 const SdClip& clip = state.clips[index];
                 // The clip that is playing is marked, which is how the list
                 // stays meaningful once the camera has run on past the one that
                 // was actually asked for.
                 const bool playing = status.position >= clip.start && status.position < clip.end();
                 const bool marked = state.selected.contains(clip.start);
-                const char* mark = clip.event ? "  event" : "";
-                const std::string label =
-                    std::format("{}  {}s{}##{}", formatLocal(clock.toLocal(clip.start), "minute"),
-                                clip.duration, mark, clip.start);
+                const std::string shown =
+                    std::format("{}  {}s", formatLocal(clock.toLocal(clip.start), "minute"),
+                                clip.duration);
+                const std::string label = std::format("{}##{}", shown, clip.start);
+                const KindLabel kind = kindLabel(clip);
+                const float rowX = ImGui::GetCursorPosX();
 
                 if (playing) {
                     ImGui::PushStyleColor(ImGuiCol_Text, theme::kAccent);
@@ -377,7 +626,15 @@ int64_t drawBrowser(App& app, float height) {
                 if (playing) {
                     ImGui::PopStyleColor();
                 }
-                if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) {
+                const bool rightClicked = ImGui::IsItemClicked(ImGuiMouseButton_Right);
+                if (kind.text != nullptr) {
+                    // Drawn over the row rather than inside its label, so the
+                    // kind can carry its own colour.
+                    ImGui::SameLine(rowX + ImGui::CalcTextSize(shown.c_str()).x +
+                                    ImGui::GetStyle().ItemSpacing.x * 2.0f);
+                    ImGui::TextColored(kind.color, "%s", kind.text);
+                }
+                if (rightClicked) {
                     if (!marked) {
                         state.selected.clear();
                         state.selected.insert(clip.start);
@@ -394,9 +651,9 @@ int64_t drawBrowser(App& app, float height) {
             if (ImGui::BeginPopup("##sd-clip-menu")) {
                 const size_t count = state.selected.size();
                 const std::string item =
-                    count <= 1 ? std::string("Save clip")
-                               : std::format("Save {} clips", count);
-                if (ImGui::MenuItem(item.c_str(), nullptr, false, count > 0)) {
+                    count <= 1 ? std::string(i18n::tr("Save clip"))
+                               : (i18n::chinese ? std::format("儲存 {} 段影片", count) : std::format("Save {} clips", count));
+                if (ImGui::MenuItem(item.c_str(), nullptr, false, count > 0 && !status.saving && !status.lensProbeBusy)) {
                     std::vector<SdClip> clips;
                     clips.reserve(count);
                     for (const SdClip& clip : state.clips) {
@@ -438,20 +695,14 @@ void useMipSampler(const ImDrawList*, const ImDrawCmd* command) {
     }
 }
 
-struct SdZoomState {
-    bool active = false;
-    ImVec2 center = ImVec2(0.5f, 0.5f);
-};
-
-SdZoomState& sdZoomState() {
-    static SdZoomState state;
-    return state;
-}
 
 struct SdSeekState {
     bool dragging = false;
     int64_t preview = 0;
 };
+
+// Padding inside the seek bar's frame, shared with the room reserved for it.
+constexpr ImVec2 kSeekPadding{12.0f, 8.0f};
 
 SdSeekState& sdSeekState() {
     static SdSeekState state;
@@ -504,11 +755,131 @@ void revealInstant(Browser& state, int64_t instant) {
     }
 }
 
+// Local wall-clock seconds back to Unix seconds, the inverse of LocalClock. The
+// earlier of two readings is taken in an hour a clock change repeats.
+int64_t localToEpoch(int64_t localSeconds) {
+    try {
+        const auto* zone = std::chrono::current_zone();
+        const auto sys = zone->to_sys(
+            std::chrono::local_seconds{std::chrono::seconds{localSeconds}},
+            std::chrono::choose::earliest);
+        return sys.time_since_epoch().count();
+    } catch (const std::exception&) {
+        return localSeconds; // as LocalClock: no zone database means UTC
+    }
+}
+
+// Reads a moment typed into Go to: "14:30", "14:30:15", "12-24 14:30" or
+// "2026-12-24 14:30[:15]" ('/' and '.' also separate the date). A time alone
+// is on the day picked in the browser, or today when none is.
+bool parseGoTo(std::string text, const Browser& state, int64_t& epoch) {
+    for (char& c : text) {
+        if (c == '/' || c == '.') {
+            c = '-';
+        }
+    }
+
+    int y = 0;
+    int mo = 0;
+    int d = 0;
+    int h = 0;
+    int mi = 0;
+    int s = 0;
+    char tail = 0;
+    bool haveDate = false;
+    bool haveYear = false;
+
+    int n = sscanf_s(text.c_str(), " %d-%d-%d %d:%d:%d %c", &y, &mo, &d, &h, &mi, &s, &tail, 1u);
+    if (n == 5 || n == 6) {
+        haveDate = haveYear = true;
+    } else {
+        s = 0;
+        n = sscanf_s(text.c_str(), " %d-%d %d:%d:%d %c", &mo, &d, &h, &mi, &s, &tail, 1u);
+        if (n == 4 || n == 5) {
+            haveDate = true;
+        } else {
+            s = 0;
+            n = sscanf_s(text.c_str(), " %d:%d:%d %c", &h, &mi, &s, &tail, 1u);
+            if (n != 2 && n != 3) {
+                return false;
+            }
+        }
+    }
+    if (h < 0 || h > 23 || mi < 0 || mi > 59 || s < 0 || s > 59) {
+        return false;
+    }
+
+    // The day the browser shows, or today, as local wall-clock seconds.
+    int64_t baseDay = 0;
+    if (state.day >= 0 && state.day < static_cast<int>(state.days.size())) {
+        baseDay = state.days[static_cast<size_t>(state.day)].localStart;
+    } else {
+        LocalClock clock;
+        baseDay = floorTo(clock.toLocal(std::chrono::duration_cast<std::chrono::seconds>(
+                                            std::chrono::system_clock::now().time_since_epoch())
+                                            .count()),
+                          kDay);
+    }
+
+    int64_t dayLocal = baseDay;
+    if (haveDate) {
+        if (!haveYear) {
+            const std::chrono::year_month_day base{
+                std::chrono::sys_days{std::chrono::days{floorTo(baseDay, kDay) / kDay}}};
+            y = static_cast<int>(base.year());
+        }
+        const std::chrono::year_month_day ymd{std::chrono::year{y},
+                                              std::chrono::month{static_cast<unsigned>(mo)},
+                                              std::chrono::day{static_cast<unsigned>(d)}};
+        if (mo < 1 || d < 1 || !ymd.ok()) {
+            return false;
+        }
+        dayLocal = std::chrono::sys_days{ymd}.time_since_epoch().count() * kDay;
+    }
+
+    epoch = localToEpoch(dayLocal + h * kHour + mi * 60 + s);
+    return true;
+}
+
+struct SdGoToState {
+    char text[40] = {};
+    bool invalid = false;
+};
+
+SdGoToState& sdGoToState() {
+    static SdGoToState state;
+    return state;
+}
+
 void handleSeekKeys(App& app) {
     if (ImGui::GetIO().WantTextInput ||
         ImGui::IsPopupOpen(nullptr,
                            ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel) ||
         sdSeekState().dragging) {
+        return;
+    }
+
+    // Space holds and carries on, as in the recording player.
+    if (ImGui::IsKeyPressed(ImGuiKey_Space, false) && app.sdPlayer().seeksInClip()) {
+        app.sdPlayer().togglePause();
+        return;
+    }
+
+    // Shift steps ten seconds instead of a clip, on a camera that can start
+    // playback inside one.
+    if (ImGui::GetIO().KeyShift && app.sdPlayer().seeksInClip()) {
+        int64_t step = 0;
+        if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow, false)) {
+            step = -10;
+        } else if (ImGui::IsKeyPressed(ImGuiKey_RightArrow, false)) {
+            step = 10;
+        }
+        if (step != 0) {
+            const int64_t at = app.sdPlayer().seekBy(step);
+            if (at > 0) {
+                revealInstant(browser(), at);
+            }
+        }
         return;
     }
 
@@ -551,6 +922,51 @@ void handleSeekKeys(App& app) {
     }
 }
 
+// This band marks entire clips. The camera may only report a detection flag.
+void eventBand(App& app, Browser& state, int64_t begin,int64_t end,int64_t shown) {
+    const auto& day=state.days[state.day];
+    const bool es=i18n::spanish;
+    const auto at=ImGui::GetCursorScreenPos();
+    float h=ImGui::GetFrameHeight();
+    float w=std::max(1.f,ImGui::GetContentRegionAvail().x-2*(h+ImGui::GetStyle().ItemSpacing.x));
+    ImGui::InvisibleButton("##sd-events",{w,h});
+    auto* draw=ImGui::GetWindowDrawList();
+    auto x=[&](int64_t t){return at.x+w*float(double(std::clamp(t,begin,end)-begin)/(end-begin));};
+    draw->AddRectFilled(at,{at.x+w,at.y+h},IM_COL32(24,26,32,255),3.f);
+    const bool hover=ImGui::IsItemHovered();
+    float mouse=ImGui::GetIO().MousePos.x;
+    const SdClip *hit=nullptr,*prev=nullptr,*next=nullptr;
+    for(int pass=0;pass<2;pass++) for(auto& hour:day.hours) for(auto i:hour.clips) {
+        if(i>=state.clips.size()) continue;
+        const auto& c=state.clips[i];
+        if(c.duration<=0 || c.hasEvent()!=bool(pass)) continue;
+        float l=x(c.start),r=std::min(at.x+w,std::max(l+(pass?2.f:1.f),x(c.end())));
+        float inset=pass?2.f:h*.32f;
+        draw->AddRectFilled({l,at.y+inset},{r,at.y+h-inset},
+            pass?ImGui::ColorConvertFloat4ToU32(kindLabel(c).color):IM_COL32(96,107,124,255));
+        if(hover && mouse>=l && mouse<r) hit=&c;
+        if(pass && c.start<shown && (!prev || prev->start<c.start)) prev=&c;
+        if(pass && c.start>shown && (!next || next->start>c.start)) next=&c;
+    }
+    draw->AddLine({x(shown),at.y},{x(shown),at.y+h},IM_COL32_WHITE,2);
+    int64_t jump=0;
+    if(hit) {
+        LocalClock clock;
+        const char* text=hit->hasEvent()?kindLabel(*hit).text:(es?"Grabación":"Recording");
+        ImGui::SetTooltip("%s   %s   %d s",formatLocal(clock.toLocal(hit->start),"minute").c_str(),text,hit->duration);
+        if(ImGui::IsItemClicked()) jump=hit->start;
+    }
+    auto step=[&](const SdClip* target,ImGuiDir dir,const char* text) {
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!target);
+        if(ImGui::ArrowButton(text,dir) && target) jump=target->start;
+        ImGui::EndDisabled();
+        ImGui::SetItemTooltip("%s",text);
+    };
+    step(prev,ImGuiDir_Left,es?"Evento anterior":"Previous event");
+    step(next,ImGuiDir_Right,es?"Evento siguiente":"Next event");
+    if(jump) { app.sdPlayer().play(jump); revealInstant(state,jump); }
+}
 void drawSeekBar(App& app) {
     Browser& state = browser();
     const SdPlayer::Status status = app.sdPlayer().status();
@@ -558,14 +974,107 @@ void drawSeekBar(App& app) {
 
     int64_t begin = 0;
     int64_t end = 0;
+    const int rangeDay=state.day;
     const bool haveRange = dayRange(state, begin, end);
     if (!haveRange) {
         seeking = {};
     }
 
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12, 8));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, kSeekPadding);
     if (ImGui::BeginChild("##sd-seek", ImVec2(0, 0),
                           ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Borders)) {
+        // Hold the picture and carry on from it, where the camera can start a
+        // recording part-way through a clip; that is what carrying on is.
+        if (app.sdPlayer().seeksInClip()) {
+            const bool paused = status.state == SdState::Paused;
+            ImGui::BeginDisabled(!paused && status.state != SdState::Playing);
+            if (ImGui::Button(paused ? i18n::tr("Continue") : i18n::tr("Pause"),
+                              ImVec2(ImGui::CalcTextSize(i18n::tr("Continue")).x +
+                                         ImGui::CalcTextSize(i18n::tr("Pause")).x,
+                                     0))) {
+                app.sdPlayer().togglePause();
+            }
+            ImGui::SetItemTooltip("%s", i18n::tr("Space pauses and continues."));
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+        }
+
+        // Playback rate, as Mi Home offers it for the model.
+        if (app.sdPlayer().playbackOptions().fastSpeeds) {
+            const int current = app.sdPlayer().speed();
+            for (const int speed : {1, 4, 16}) {
+                const std::string label = std::format("{}x##sd-speed{}", speed, speed);
+                const bool active = speed == current;
+                if (active) {
+                    ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+                }
+                if (ImGui::Button(label.c_str())) {
+                    app.sdPlayer().setSpeed(speed);
+                }
+                if (active) {
+                    ImGui::PopStyleColor();
+                }
+                ImGui::SetItemTooltip("%s", i18n::tr("Playback speed. The camera sends no sound "
+                                                     "above 1x and fewer frames at 16x."));
+                ImGui::SameLine();
+            }
+            ImGui::Dummy(ImVec2(8.0f, 0.0f));
+            ImGui::SameLine();
+        }
+
+        // Straight to a moment, rather than through day, hour and clip.
+        SdGoToState& goTo = sdGoToState();
+        const bool canGo = !state.days.empty();
+        ImGui::BeginDisabled(!canGo);
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextUnformatted(i18n::tr("Go to"));
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(220.0f);
+        bool go = ImGui::InputTextWithHint("##sd-goto", i18n::tr("HH:MM:SS or YYYY-MM-DD HH:MM"),
+                                           goTo.text, sizeof(goTo.text),
+                                           ImGuiInputTextFlags_EnterReturnsTrue);
+        ImGui::SetItemTooltip("%s", i18n::tr("A time alone is on the day picked on the left. "
+                                             "Enter plays from there."));
+        ImGui::SameLine();
+        go = ImGui::Button(i18n::tr("Go")) || go;
+        if (go) {
+            int64_t target = 0;
+            goTo.invalid = !parseGoTo(goTo.text, state, target);
+            if (!goTo.invalid) {
+                app.sdPlayer().play(target);
+                revealInstant(state, target);
+            }
+        }
+
+        // Relative steps, only where the camera can start inside a clip:
+        // elsewhere every one of them would land back on the clip's start.
+        if (app.sdPlayer().seeksInClip()) {
+            const bool playing = (status.position > 0 || status.requested > 0) &&
+                                 (status.state == SdState::Playing ||
+                                  status.state == SdState::Paused);
+            ImGui::BeginDisabled(!playing);
+            constexpr struct {
+                const char* label;
+                int64_t seconds;
+            } kSteps[] = {{"-1 min", -60}, {"-10 s", -10}, {"+10 s", 10}, {"+1 min", 60}};
+            for (const auto& step : kSteps) {
+                ImGui::SameLine();
+                if (ImGui::Button(i18n::tr(step.label))) {
+                    const int64_t at = app.sdPlayer().seekBy(step.seconds);
+                    if (at > 0) {
+                        revealInstant(state, at);
+                    }
+                }
+            }
+            ImGui::EndDisabled();
+        }
+        ImGui::EndDisabled();
+        if (goTo.invalid) {
+            ImGui::SameLine();
+            ImGui::TextColored(theme::kFailed, "%s",
+                               i18n::tr("Enter a time such as 14:30, 14:30:15 or 2026-12-24 14:30."));
+        }
+
         ImGui::BeginDisabled(!haveRange);
         LocalClock clock;
         const int64_t shown = seeking.dragging ? seeking.preview
@@ -590,94 +1099,172 @@ void drawSeekBar(App& app) {
             revealInstant(state, position);
         }
         ImGui::SetItemTooltip(
-            "The camera plays from the start of the clip covering this moment. "
-            "Left and Right skip a clip.");
+            "%s", app.sdPlayer().seeksInClip()
+                      ? i18n::tr("Plays from this moment. Left and Right skip a clip; "
+                                 "Shift+Left and Shift+Right step 10 seconds.")
+                      : i18n::tr("The camera plays from the start of the clip covering this "
+                                 "moment. Left and Right skip a clip."));
         ImGui::EndDisabled();
+        if(haveRange && state.day==rangeDay) eventBand(app,state,begin,end,shown);
     }
     ImGui::EndChild();
     ImGui::PopStyleVar();
 }
 
-void drawPicture(App& app, float height) {
+void drawPicture(App& app, float height, float width, bool other = false) {
     SdPlayer& player = app.sdPlayer();
     const SdPlayer::Status status = player.status();
 
-    if (!ImGui::IsMouseDown(ImGuiMouseButton_Right) ||
-        ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
-        sdZoomState().active = false;
-    }
 
-    if (ImGui::BeginChild("##sd-picture", ImVec2(0, height), ImGuiChildFlags_Borders)) {
+    if (ImGui::BeginChild(other ? "##sd-pair" : "##sd-picture", ImVec2(width, height),
+                          ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoScrollbar)) {
+        const bool lens2 = (player.camera().channel == "1") != other;
+        if (player.paired()) ImGui::TextColored(theme::kAccent,"%s %d",i18n::spanish ? "Lente" : "Lens", lens2 ? 2 : 1);
         const ImVec2 tileOrigin = ImGui::GetCursorScreenPos();
         const ImVec2 area = ImGui::GetContentRegionAvail();
 
-        player.present(app.gpu(), app.sdTexture());
-        ID3D11ShaderResourceView* view = app.sdTexture().view();
-        bool zoomActive = false;
+
+        auto& texture = other ? player.otherTexture() : app.sdTexture();
+        ID3D11ShaderResourceView* view = texture.view();
+        bool zoomActive = false, zoomReset = false;
 
         if (view == nullptr) {
-            const char* note = "Waiting for the camera";
+            const char* note = i18n::tr("Waiting for the camera");
             if (!status.error.empty()) {
-                note = status.error.c_str();
+                note = sdMessage(status.error);
             } else if (status.filePlayback && status.state == SdState::Playing) {
-                note = status.message.empty() ? "Fetching the recording" : status.message.c_str();
-            } else if (status.filePlayback) {
-                note = "Pick a clip to play this lens";
+                note = status.message.empty() ? i18n::tr("Fetching the recording") : status.message.c_str();
+            } else if (status.filePlayback && status.state == SdState::Ready) {
+                note = i18n::tr("Pick a clip to play this lens");
+            }
+            if (other && status.position > 0) {
+                note = player.otherLoading() ?
+                    (i18n::spanish ? "Cargando la otra lente..." : "Loading other lens...") :
+                    player.otherFailed() ?
+                    (i18n::spanish ? "Lente no disponible" : "Lens unavailable") :
+                    (i18n::spanish ? "Sin vídeo en este instante" : "No video at this time");
             }
             ui::centeredNote(note, area.x, area.y);
         } else {
-            const float contentWidth = static_cast<float>(std::max(status.width, 1));
-            const float contentHeight = static_cast<float>(std::max(status.height, 1));
+            const float contentWidth = static_cast<float>(std::max(texture.width(), 1u));
+            const float contentHeight = static_cast<float>(std::max(texture.height(), 1u));
             ImVec2 drawSize;
             ImVec2 offset;
             letterbox(area.x, area.y, contentWidth, contentHeight, drawSize, offset);
 
             const ImVec2 imageOrigin(tileOrigin.x + offset.x, tileOrigin.y + offset.y);
             const ImVec2 imageEnd(imageOrigin.x + drawSize.x, imageOrigin.y + drawSize.y);
-            const bool imageHovered = ImGui::IsMouseHoveringRect(imageOrigin, imageEnd);
-            ImGuiIO& io = ImGui::GetIO();
-            SdZoomState& zoom = sdZoomState();
+            const bool imageHovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) &&
+                ImGui::IsMouseHoveringRect(imageOrigin, imageEnd);
 
-            const float factor = app.config().liveViewZoom;
-            const float visibleSpan = 1.0f / factor;
-            const float halfSpan = visibleSpan * 0.5f;
-
-            if (imageHovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right) && factor > 1.0f) {
-                zoom.active = true;
-                const float pointerX =
-                    std::clamp((io.MousePos.x - imageOrigin.x) / drawSize.x, 0.0f, 1.0f);
-                const float pointerY =
-                    std::clamp((io.MousePos.y - imageOrigin.y) / drawSize.y, 0.0f, 1.0f);
-                zoom.center.x = pointerX + (0.5f - pointerX) * visibleSpan;
-                zoom.center.y = pointerY + (0.5f - pointerY) * visibleSpan;
-            }
-
-            zoomActive = zoom.active && ImGui::IsMouseDown(ImGuiMouseButton_Right);
-            if (zoomActive) {
-                if (!ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
-                    zoom.center.x -= io.MouseDelta.x * visibleSpan / drawSize.x;
-                    zoom.center.y -= io.MouseDelta.y * visibleSpan / drawSize.y;
-                }
-                zoom.center.x = std::clamp(zoom.center.x, halfSpan, 1.0f - halfSpan);
-                zoom.center.y = std::clamp(zoom.center.y, halfSpan, 1.0f - halfSpan);
-            }
-
-            const ImVec2 uv0 = zoomActive
-                                   ? ImVec2(zoom.center.x - halfSpan, zoom.center.y - halfSpan)
-                                   : ImVec2(0.0f, 0.0f);
-            const ImVec2 uv1 = zoomActive
-                                   ? ImVec2(zoom.center.x + halfSpan, zoom.center.y + halfSpan)
-                                   : ImVec2(1.0f, 1.0f);
+            const auto crop = videoZoom("sd/" + player.camera().did + "/" + (lens2 ? "1" : "0"),
+                imageOrigin, drawSize, app.config().liveViewZoom, imageHovered, zoomReset);
+            zoomActive = crop.scale > 1.f;
+            const ImVec2 uv0(crop.x, crop.y), uv1(crop.x + crop.span(), crop.y + crop.span());
 
             ImGui::SetCursorScreenPos(imageOrigin);
             ImDrawList* drawList = ImGui::GetWindowDrawList();
             drawList->AddCallback(useMipSampler, app.gpu().mipSampler());
             ImGui::Image(reinterpret_cast<ImTextureID>(view), drawSize, uv0, uv1);
             drawList->AddCallback(ImGui::GetPlatformIO().DrawCallback_ResetRenderState, nullptr);
+            zoomBadge(imageOrigin, crop.scale);
 
             if (imageHovered) {
                 ImGui::SetMouseCursor(zoomActive ? ImGuiMouseCursor_ResizeAll
                                                  : ImGuiMouseCursor_Hand);
+            }
+        }
+    }
+    ImGui::EndChild();
+}
+
+std::string liveKey(const CameraStream& s) {
+    return s.config.did + "/" + s.config.channel;
+}
+
+void drawExpandedLive(App& app, CameraStream& s, float height, std::string& expanded) {
+    if (ImGui::BeginChild("##expanded-live", {0,height}, ImGuiChildFlags_Borders,
+                          ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+        if (ImGui::SmallButton(i18n::spanish ? "Cerrar" : "Close")) expanded.clear();
+        ImGui::SameLine();
+        ImGui::TextColored(theme::kLive, "%s  %s", i18n::spanish ? "DIRECTO" : "LIVE",
+                           s.config.label().c_str());
+        const auto area = ImGui::GetContentRegionAvail();
+        s.worker->present(app.gpu(), s.texture);
+        if (s.worker->status().state == StreamState::Streaming && s.texture.ready()) {
+            ImVec2 size, offset;
+            letterbox(area.x, area.y, static_cast<float>(s.texture.width()),
+                      static_cast<float>(s.texture.height()), size, offset);
+            const auto start = ImGui::GetCursorScreenPos();
+            const ImVec2 pos(start.x+offset.x, start.y+offset.y);
+            const bool hovered = ImGui::IsWindowHovered() &&
+                ImGui::IsMouseHoveringRect(pos, {pos.x+size.x, pos.y+size.y});
+            bool reset = false;
+            const auto crop = videoZoom("preview/"+liveKey(s), pos, size,
+                                        app.config().liveViewZoom, hovered, reset);
+            ImGui::SetCursorScreenPos(pos);
+            ImGui::Image(reinterpret_cast<ImTextureID>(s.texture.view()), size,
+                         {crop.x,crop.y}, {crop.x+crop.span(),crop.y+crop.span()});
+            zoomBadge(pos, crop.scale);
+            if (hovered && crop.scale > 1) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
+        } else {
+            ui::centeredNote(i18n::tr("Waiting for video..."), area.x, area.y);
+        }
+    }
+    ImGui::EndChild();
+}
+
+void drawLiveStrip(App& app, const std::vector<CameraStream*>& views, float height,
+                   std::string& expanded, CameraStream* shown) {
+    if (ImGui::BeginChild("##sd-live", ImVec2(0, height), ImGuiChildFlags_None,
+                          ImGuiWindowFlags_HorizontalScrollbar)) {
+        const auto& style = ImGui::GetStyle();
+        const float gap = style.ItemSpacing.x;
+        const float videoH = std::max(24.f, height - style.ScrollbarSize -
+                                      ImGui::GetTextLineHeightWithSpacing() - 3.f);
+        const float width = std::clamp((ImGui::GetContentRegionAvail().x + gap) /
+            static_cast<float>(views.size()) - gap, videoH * 1.35f, videoH * 2.4f);
+        const float total = (width + gap) * views.size() - gap;
+        const float left = ImGui::GetCursorPosX() +
+            std::max(0.f, (ImGui::GetContentRegionAvail().x - total) * .5f);
+        const float top = ImGui::GetCursorPosY();
+        for (size_t i = 0; i < views.size(); ++i) {
+            auto& s = *views[i];
+            ImGui::SetCursorPos(ImVec2(left + i * (width + gap), top));
+            const auto pos = ImGui::GetCursorScreenPos();
+            ImGui::PushID(static_cast<int>(i));
+            if (ImGui::InvisibleButton("##preview", {width, videoH + ImGui::GetTextLineHeightWithSpacing()}))
+                expanded = expanded == liveKey(s) ? std::string{} : liveKey(s);
+            ImGui::PopID();
+            if (!ImGui::IsItemVisible()) continue;
+            if (&s != shown) s.worker->present(app.gpu(), s.texture);
+            const bool live = s.worker->status().state == StreamState::Streaming && s.texture.ready();
+            auto* draw = ImGui::GetWindowDrawList();
+            draw->AddRectFilled(pos, ImVec2(pos.x + width, pos.y + videoH), IM_COL32(10,11,15,255));
+            if (live) {
+                ImVec2 size, offset;
+                letterbox(width, videoH, static_cast<float>(s.texture.width()),
+                          static_cast<float>(s.texture.height()), size, offset);
+                const ImVec2 p(pos.x + offset.x, pos.y + offset.y);
+                draw->AddImage(reinterpret_cast<ImTextureID>(s.texture.view()), p,
+                               ImVec2(p.x + size.x, p.y + size.y));
+            }
+            const auto label = s.config.label();
+            const auto prefix = live ? (i18n::spanish ? "DIRECTO" : "LIVE")
+                                     : (i18n::spanish ? "SIN VÍDEO" : "OFFLINE");
+            const auto color = ImGui::GetColorU32(live ? theme::kLive : theme::kMuted);
+            const float y = pos.y + videoH + 2;
+            draw->PushClipRect(ImVec2(pos.x,y), ImVec2(pos.x+width,y+ImGui::GetTextLineHeight()), true);
+            draw->AddText(ImVec2(pos.x,y), color, prefix);
+            const float x = pos.x + ImGui::CalcTextSize(prefix).x + gap;
+            const std::string name = (s.config.channel == "1" ? "L2  " : "") + label;
+            draw->AddText(ImVec2(x,y), ImGui::GetColorU32(ImGuiCol_Text), name.c_str());
+            draw->PopClipRect();
+            if (expanded == liveKey(s) || ImGui::IsItemHovered())
+                draw->AddRect(pos, {pos.x+width,pos.y+videoH}, ImGui::GetColorU32(theme::kAccent));
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+                ImGui::SetTooltip("%s", label.c_str());
             }
         }
     }
@@ -691,20 +1278,68 @@ void drawSdCardView(App& app) {
     handleSeekKeys(app);
 
     drawToolbar(app);
+    if (app.screen() != Screen::SdCard) return;
     ImGui::Spacing();
 
-    const float seekReserve = 48.0f;
-    const float height = std::max(80.0f, ImGui::GetContentRegionAvail().y - seekReserve);
+    // Room for the seek bar below: its two rows (Go to, then the day's slider),
+    // the padding and border around them, and the gap above. Measured from the
+    // style rather than fixed, so a larger font or UI scale does not push the
+    // slider off the bottom of the window.
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const float seekReserve = 3.0f * ImGui::GetFrameHeight() + 3.0f * style.ItemSpacing.y +
+                              2.0f * kSeekPadding.y + 2.0f * style.ChildBorderSize;
+    std::vector<CameraStream*> views;
+    for (auto& s : app.streams()) {
+        if (s->worker && s->worker->running() && !s->pausedForSd &&
+            s->config.did != app.sdPlayer().camera().did) views.push_back(s.get());
+    }
+    const float available = ImGui::GetContentRegionAvail().y - seekReserve;
+    const float strip = views.empty() ? 0.f : std::clamp(available * .22f, 90.f, 205.f);
+    const float height = std::max(80.0f, available - strip - (strip ? style.ItemSpacing.y : 0.f));
 
     const int64_t chosen = drawBrowser(app, height);
     ImGui::SameLine();
-    drawPicture(app, height);
+    static std::string expanded;
+    static int lastFrame = -2;
+    if (lastFrame + 1 != ImGui::GetFrameCount()) expanded.clear();
+    lastFrame = ImGui::GetFrameCount();
+    CameraStream* shown = nullptr;
+    for (auto* s : views) if (liveKey(*s) == expanded) shown = s;
+    if (!shown) expanded.clear();
+    const float half = std::max(1.f, (ImGui::GetContentRegionAvail().x - style.ItemSpacing.x) * .5f);
+    auto& sd=app.sdPlayer();
+    sd.present(app.gpu(),app.sdTexture());
+    if (sd.paired() && wide::supported(sd.camera()) && wide::settings(sd.camera()).enabled &&
+        app.sdTexture().ready() && sd.otherTexture().ready()) {
+        if (ImGui::BeginChild("##cw-wide",{shown?half:0.f,height},ImGuiChildFlags_Borders,
+                             ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoScrollWithMouse)) {
+            bool active=false, reset=false;
+            wide::draw(app,sd.camera(),app.sdTexture(),sd.otherTexture(),
+                       ImGui::GetContentRegionAvail(),false,active,reset,useMipSampler);
+        }
+        ImGui::EndChild();
+    } else if (sd.paired()) {
+        const float width = shown ? half : ImGui::GetContentRegionAvail().x;
+        const bool stack = width < height * 1.65f;
+        const float h = stack ? std::max(1.f,(height-style.ItemSpacing.y)*.5f) : height;
+        const float w = stack ? width : std::max(1.f,(width-style.ItemSpacing.x)*.5f);
+        ImGui::BeginGroup();
+        drawPicture(app,h,w);
+        if (!stack) ImGui::SameLine();
+        drawPicture(app,h,w,true);
+        ImGui::EndGroup();
+    } else drawPicture(app, height, shown ? half : 0.f);
+    if (shown) {
+        ImGui::SameLine();
+        drawExpandedLive(app, *shown, height, expanded);
+    }
 
     if (chosen > 0) {
         app.sdPlayer().play(chosen);
     }
 
     drawSeekBar(app);
+    if (!views.empty()) drawLiveStrip(app, views, strip, expanded, shown);
 }
 
 } // namespace xv

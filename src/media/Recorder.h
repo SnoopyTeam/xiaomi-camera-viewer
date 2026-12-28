@@ -53,6 +53,7 @@ public:
     bool writeAudio(const uint8_t* data, size_t size, int64_t ptsMs, std::string& error);
 
     [[nodiscard]] bool hasAudio() const { return hasAudio_; }
+    [[nodiscard]] bool wroteAudio() const { return lastAudioPts_ >= 0; }
 
     // Finishes the file. Safe to call when nothing is open, which is what makes
     // it usable from every teardown path.

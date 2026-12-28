@@ -15,6 +15,7 @@ import (
 
 	"github.com/spec8472/xiaomi-viewer/bridge/internal/cloud"
 	"github.com/spec8472/xiaomi-viewer/bridge/internal/miss/cs2"
+	"github.com/spec8472/xiaomi-viewer/bridge/internal/recordings"
 	"github.com/spec8472/xiaomi-viewer/bridge/internal/stream"
 )
 
@@ -92,6 +93,10 @@ func TestIsDualLensModel(t *testing.T) {
 		{"isa.camera.cw501d", true},
 		{"isa.camera.hlmax", true},
 		{"mxiang.camera.c500os", true},
+		{"chuangmi.camera.072ae2", true},
+		{"chuangmi.camera.075ae1", true},
+		{"chuangmi.camera.021a04", false},
+		{"chuangmi.camera.072ae2x", false},
 		{"vendor.camera.CW500", true},
 		{"isa.camera.hlc8a", false},
 		// CW700S uses two focal lengths for one hybrid-zoom view. Do not put it
@@ -241,7 +246,7 @@ func TestStreamOpenDoesNotTrustSavedIP(t *testing.T) {
 					if tt.unsupported {
 						vendor = 1
 					}
-					body = fmt.Sprintf(`{"code":0,"result":{"vendor":{"vendor":%d}}}`, vendor)
+					body = fmt.Sprintf(`{"code":0,"result":{"vendor":{"vendor":%d,"vendor_params":{"p2p_id":"sensitive-peer","relay_server":"sensitive-server"}}}}`, vendor)
 				default:
 					t.Errorf("unexpected request: %s", req.URL)
 					status = http.StatusInternalServerError
@@ -290,6 +295,12 @@ func TestStreamOpenDoesNotTrustSavedIP(t *testing.T) {
 			out := decode(t, response)
 			if out["ok"] != false || out["error"] != tt.wantError {
 				t.Errorf("response = %v, want discovery error %q", out, tt.wantError)
+			}
+			rawFacts := handleCall("device.transportFacts", []byte(`{"user_id":"test-user","did":"camera"}`))
+			cached := decode(t, rawFacts)
+			summary, ok := cached["facts"].(map[string]any)
+			if !ok || cached["available"] != true || summary["peer"] != true || summary["relay"] != true || strings.Contains(string(rawFacts), "sensitive-") {
+				t.Fatal("missing or unsafe diagnostics after failed open")
 			}
 			wantLookups := 1
 			if tt.unsupported {
@@ -393,5 +404,287 @@ func TestErrorResponseIsAlwaysParseable(t *testing.T) {
 	}
 	if out["error"] == nil {
 		t.Error("expected an error member")
+	}
+}
+
+func TestRelayTestOptions(t *testing.T) {
+	for _, model := range []string{"chuangmi.camera.021a04", "chuangmi.camera.072ae2", "chuangmi.camera.075ae1", "isa.camera.hlc8a"} {
+		ch, q, ok := relayTestOptions(openRequest{Model: model})
+		if !ok || ch != "0" || q != "sd" {
+			t.Fatal(model)
+		}
+		_, _, ok = relayTestOptions(openRequest{Model: model, Channel: "1", Quality: "hd"})
+		if ok != (model == "chuangmi.camera.072ae2" || model == "chuangmi.camera.075ae1") {
+			t.Fatal(model)
+		}
+	}
+	for _, r := range []openRequest{{Model: "unknown"}, {Model: "chuangmi.camera.021a04", Audio: true}, {Model: "chuangmi.camera.021a04", NativeSD: true}, {Model: "chuangmi.camera.072ae2", Channel: "both"}, {Model: "chuangmi.camera.021a04", Quality: "3"}} {
+		if _, _, ok := relayTestOptions(r); ok {
+			t.Fatal("unexpected options")
+		}
+	}
+}
+
+func TestRelayGridOptions(t *testing.T) {
+	for _, mode := range []string{"online", "auto"} {
+		for _, model := range []string{"chuangmi.camera.021a04", "chuangmi.camera.072ae2", "chuangmi.camera.075ae1", "isa.camera.hlc8a"} {
+			req := openRequest{Connection: mode, Model: model, Audio: true, Quality: "5"}
+			ch, q, ok := relayGridOptions(req)
+			if !ok || ch != "0" || q != "sd" {
+				t.Fatalf("default online profile for %s / %s: %q, %q, %v", mode, model, ch, q, ok)
+			}
+			req.RemoteAudio = true
+			req.RemoteQuality = "hd"
+			_, q, ok = relayGridOptions(req)
+			if !ok || q != "hd" {
+				t.Fatal("experimental HD must be explicitly selected")
+			}
+			req.Channel = "1"
+			_, _, ok = relayGridOptions(req)
+			if ok != (model == "chuangmi.camera.072ae2" || model == "chuangmi.camera.075ae1") {
+				t.Fatal("invalid lens acceptance", model)
+			}
+		}
+	}
+	for _, req := range []openRequest{
+		{Connection: "local", Model: "chuangmi.camera.021a04"},
+		{Connection: "online", Model: "unknown"},
+		{Connection: "online", Model: "chuangmi.camera.021a04", NativeSD: true},
+		{Connection: "online", Model: "chuangmi.camera.072ae2", Channel: "10"},
+		{Connection: "online", Model: "chuangmi.camera.021a04", RemoteQuality: "5"},
+	} {
+		if _, _, ok := relayGridOptions(req); ok {
+			t.Fatal("invalid online options accepted")
+		}
+	}
+}
+
+func TestRemoteAudioOptIn(t *testing.T) {
+	var req openRequest
+	if err := json.Unmarshal([]byte(`{"connection":"online","model":"chuangmi.camera.021a04","audio":true}`), &req); err != nil {
+		t.Fatal(err)
+	}
+	if req.RemoteAudio {
+		t.Fatal("LAN audio must not enable remote audio")
+	}
+	if _, _, ok := relayGridOptions(req); !ok {
+		t.Fatal("silent remote grid must remain available")
+	}
+	if err := json.Unmarshal([]byte(`{"remote_audio":true}`), &req); err != nil || !req.RemoteAudio {
+		t.Fatal("explicit remote audio setting was not parsed")
+	}
+	req.Audio = false
+	if _, _, ok := relayTestOptions(req); ok {
+		t.Fatal("manual relay test must stay silent")
+	}
+	if _, _, ok := relayGridOptions(req); !ok {
+		t.Fatal("grid must allow opt-in on a supported camera")
+	}
+	req.Model = "unknown"
+	if _, _, ok := relayGridOptions(req); ok {
+		t.Fatal("audio must not expand the supported camera set")
+	}
+}
+
+func TestRemotePTZScope(t *testing.T) {
+	for _, model := range []string{"chuangmi.camera.021a04", "chuangmi.camera.072ae2", "isa.camera.hlc8a"} {
+		if !remotePtzModel(model, "0") || !remotePtzModel(model, "") || remotePtzModel(model, "1") {
+			t.Fatal("incorrect remote motor scope", model)
+		}
+	}
+	for _, model := range []string{"chuangmi.camera.075ae1", "unknown"} {
+		if remotePtzModel(model, "0") {
+			t.Fatal("fixed or unsupported model admitted", model)
+		}
+	}
+	for _, enabled := range []bool{false, true} {
+		s := &stream.Session{Protocol: "cs2-relay", RemotePTZ: enabled}
+		if !remoteGridCommandAllowed(s, "stats") || remoteGridCommandAllowed(s, "ptz.step") != enabled {
+			t.Fatal("incorrect remote command capability")
+		}
+		for _, command := range []string{"ptz.raw", "command.raw", "recordings.list", "playback.start", "talk.start", "talk.frame", "talk.stop"} {
+			if remoteGridCommandAllowed(s, command) {
+				t.Fatal("unexpected remote command", command)
+			}
+		}
+		if !enabled {
+			res := handleStreamCommand(s, []byte(`{"method":"ptz.step","direction":"left"}`))
+			var out map[string]any
+			if json.Unmarshal(res, &out) != nil || out["ok"] != false {
+				t.Fatal("non-grid or fixed lens must reject a motor step")
+			}
+		}
+	}
+}
+
+func TestRemoteTalkScope(t *testing.T) {
+	for _, model := range []string{"chuangmi.camera.021a04", "chuangmi.camera.072ae2", "chuangmi.camera.075ae1", "isa.camera.hlc8a"} {
+		if !remoteTalkModel(model, "0", true) || remoteTalkModel(model, "1", true) ||
+			remoteTalkModel(model, "0", false) || remoteTalkModel(model, "10", true) {
+			t.Fatal("incorrect remote talk scope", model)
+		}
+	}
+	if remoteTalkModel("unknown", "0", true) {
+		t.Fatal("unsupported model")
+	}
+	for _, enabled := range []bool{false, true} {
+		s := &stream.Session{Protocol: "cs2-relay", RemoteTalk: enabled}
+		for _, name := range []string{"talk.start", "talk.frame", "talk.stop"} {
+			if remoteGridCommandAllowed(s, name) != enabled {
+				t.Fatal("talk scope", name)
+			}
+		}
+		for _, name := range []string{"ptz.raw", "command.raw", "recordings.list", "playback.start", "recordings.file"} {
+			if remoteGridCommandAllowed(s, name) {
+				t.Fatal("unexpected permission", name)
+			}
+		}
+	}
+}
+
+func TestRelaySDOptions(t *testing.T) {
+	for _, model := range []string{"chuangmi.camera.021a04", "chuangmi.camera.072ae2", "chuangmi.camera.075ae1", "isa.camera.hlc8a"} {
+		req := openRequest{Model: model, RemoteSD: true, Connection: "online", Channel: "0", RemoteQuality: "hd"}
+		ch, q, ok := relaySDOptions(req)
+		if !ok || ch != "0" || q != "sd" || relaySDStorageChannel(req) != 0 {
+			t.Fatalf("unexpected SD negotiation: %s %s %v", ch, q, ok)
+		}
+		for _, change := range []func(*openRequest){
+			func(r *openRequest) { r.Connection = "local" },
+			func(r *openRequest) { r.Connection = "auto" },
+			func(r *openRequest) { r.Channel = "2" },
+			func(r *openRequest) { r.NativeSD = true },
+			func(r *openRequest) { r.RelayTest = true },
+			func(r *openRequest) { r.PreferRelay = true },
+			func(r *openRequest) { r.Audio = true },
+			func(r *openRequest) { r.RemoteAudio = true },
+			func(r *openRequest) { r.RemoteSD = false },
+			func(r *openRequest) { r.Model = "unknown" },
+		} {
+			other := req
+			change(&other)
+			if _, _, ok := relaySDOptions(other); ok {
+				t.Fatalf("accepted invalid SD route: %+v", other)
+			}
+		}
+		if _, _, ok := relayGridOptions(req); ok {
+			t.Fatal("storage session must not be live grid")
+		}
+	}
+}
+
+func TestRemoteSecondarySD(t *testing.T) {
+	for _, model := range []string{"chuangmi.camera.021a04", "chuangmi.camera.072ae2", "chuangmi.camera.075ae1", "isa.camera.hlc8a"} {
+		req := openRequest{Model: model, RemoteSD: true, Connection: "online", Channel: "1"}
+		ch, q, ok := relaySDOptions(req)
+		if ok != (model == "chuangmi.camera.072ae2") || (ok && (ch != "1" || q != "sd" || relaySDStorageChannel(req) != 10)) {
+			t.Fatalf("unexpected secondary SD negotiation %s %s %s %v", model, ch, q, ok)
+		}
+	}
+	// Normal live requests must not be remapped to the primary media channel.
+	live := openRequest{Model: "chuangmi.camera.072ae2", Connection: "online", Channel: "1", RemoteQuality: "sd"}
+	if ch, _, ok := relayGridOptions(live); !ok || ch != "1" || relaySDStorageChannel(live) != 0 {
+		t.Fatalf("live secondary route changed: %s %v", ch, ok)
+	}
+	clips, starts := distinctSecondaryClips([]recordings.Clip{{Start: 100, Duration: 60}}, []recordings.Clip{{Start: 100, Duration: 60}, {Start: 200, Duration: 60}, {Start: 200, Duration: 60}, {Start: 300, Duration: 0}})
+	if len(clips) != 1 || clips[0].Start != 200 || !starts[200] || starts[100] || starts[300] {
+		t.Fatalf("unexpected distinct clips %v %v", clips, starts)
+	}
+	s := &stream.Session{Protocol: "cs2-relay", RemoteSD: true, RemoteSDStorage: 10, RemoteSDStarts: starts}
+	for _, req := range []string{
+		`{"method":"recordings.list","channel":0}`,
+		`{"method":"recordings.file","channel":1,"start":200}`,
+		`{"method":"recordings.file","channel":10,"start":100}`,
+		`{"method":"recordings.lens2Info"}`,
+	} {
+		ans := string(handleStreamCommand(s, []byte(req)))
+		if !strings.Contains(ans, "mismatch") && !strings.Contains(ans, "distinct indexed") && !strings.Contains(ans, "unavailable") {
+			t.Fatalf("unscoped request: %s", ans)
+		}
+	}
+}
+
+func TestRemotePeerScope(t *testing.T) {
+	for _, s := range []*stream.Session{
+		{Protocol: "cs2-lan", RemoteSDLensProbe: true},
+		{Protocol: "cs2-relay", RemoteSD: true},
+		{Protocol: "cs2-relay", RemoteSD: true, RemoteSDStorage: 10},
+		{Protocol: "cs2-relay"},
+	} {
+		for _, req := range []string{
+			`{"method":"recordings.peer.list","channel":10}`,
+			`{"method":"recordings.peer.file","channel":10,"start":500}`,
+		} {
+			if ans := string(handleStreamCommand(s, []byte(req))); !strings.Contains(ans, "unavailable") {
+				t.Fatalf("unscoped peer: %s", ans)
+			}
+		}
+	}
+	s := &stream.Session{Protocol: "cs2-relay", RemoteSD: true, RemoteSDLensProbe: true, RemoteSDStarts: map[int64]bool{200: true}}
+	if !remoteGridCommandAllowed(s, "recordings.peer.list") || !remoteGridCommandAllowed(s, "recordings.peer.file") {
+		t.Fatal("verified C300 primary peer denied")
+	}
+	for _, req := range []string{
+		`{"method":"recordings.peer.list","channel":0}`,
+		`{"method":"recordings.peer.file","channel":1,"start":200}`,
+		`{"method":"recordings.peer.file","channel":10,"start":100}`,
+		`{"method":"recordings.file","channel":10,"start":200}`,
+	} {
+		ans := string(handleStreamCommand(s, []byte(req)))
+		if !strings.Contains(ans, "mismatch") && !strings.Contains(ans, "unavailable") && !strings.Contains(ans, "distinct indexed") {
+			t.Fatalf("unscoped peer: %s", ans)
+		}
+	}
+}
+
+func TestRemoteSDCommands(t *testing.T) {
+	s := &stream.Session{Protocol: "cs2-relay", RemoteSD: true}
+	for _, method := range []string{"stats", "recordings.list", "recordings.file"} {
+		if !remoteGridCommandAllowed(s, method) {
+			t.Fatalf("denied %s", method)
+		}
+	}
+	for _, method := range []string{"auto.lanReady", "recordings.other", "recordings.events", "recordings.inspect", "playback.start", "playback.stop", "ptz", "talk.start", "raw", "format", "delete"} {
+		if remoteGridCommandAllowed(s, method) {
+			t.Fatalf("allowed %s", method)
+		}
+		request, _ := json.Marshal(map[string]any{"method": method})
+		if !strings.Contains(string(handleStreamCommand(s, request)), "command unavailable") {
+			t.Fatalf("request not rejected: %s", method)
+		}
+	}
+	for _, method := range []string{"recordings.list", "recordings.file"} {
+		request, _ := json.Marshal(map[string]any{"method": method, "channel": 10})
+		if !strings.Contains(string(handleStreamCommand(s, request)), "session storage channel mismatch") {
+			t.Fatalf("secondary request not rejected: %s", method)
+		}
+	}
+}
+
+func TestLens2IndexDiagnosticScope(t *testing.T) {
+	for _, s := range []*stream.Session{
+		{Protocol: "cs2-relay", RemoteSD: true},
+		{Protocol: "cs2-relay"},
+		{Protocol: "cs2-relay", RemoteSDLensProbe: true},
+		{Protocol: "cs2-lan"},
+	} {
+		ans := handleStreamCommand(s, []byte(`{"method":"recordings.lens2Info"}`))
+		if !strings.Contains(string(ans), "unavailable") {
+			t.Fatalf("unscoped diagnostic: %s", ans)
+		}
+	}
+	s := &stream.Session{Protocol: "cs2-relay", RemoteSD: true, RemoteSDLensProbe: true}
+	if !remoteGridCommandAllowed(s, "recordings.lens2Info") {
+		t.Fatal("C300 diagnostic not allowed")
+	}
+	for _, method := range []string{"recordings.list", "recordings.file", "recordings.lens2Info"} {
+		req, _ := json.Marshal(map[string]any{"method": method, "channel": 10})
+		if !strings.Contains(string(handleStreamCommand(s, req)), "session storage channel mismatch") {
+			t.Fatalf("secondary file or raw index allowed: %s", method)
+		}
+	}
+	got := lens2IndexCounts([]recordings.Clip{{Start: 100}, {Start: 200}}, []recordings.Clip{{Start: 100}, {Start: 300}, {Start: 400}})
+	if got["primary"] != 2 || got["secondary"] != 3 || got["distinct"] != 2 {
+		t.Fatalf("wrong counts: %v", got)
 	}
 }

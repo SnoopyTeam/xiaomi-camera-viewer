@@ -16,6 +16,7 @@
 #include "app/Version.h"
 #include "bridge/Bridge.h"
 #include "config/Config.h"
+#include "ui/Locale.h"
 
 namespace xv {
 namespace {
@@ -66,6 +67,20 @@ void aside(const char* text) {
 }
 
 void drawGettingStarted() {
+    if (i18n::spanish) {
+        paragraph("Inicia sesión con tu cuenta Mi y elige la misma región que en Xiaomi Home. Cierra la vista en directo del móvil si la cámara no admite varias conexiones.");
+        paragraph("Abre Gestionar cámaras, actualiza la lista y añade las cámaras a la cuadrícula. Haz doble clic en una vista para ampliarla o volver al mosaico.");
+        paragraph("En Archivo > Configuración puedes cambiar la escala, la fuente y la carpeta de grabaciones. El menú Idioma guarda tu elección para el próximo inicio.");
+        aside("Versión de prueba para C300 Dual y CW100 Dual. Los cambios de ajustes se envían a la cámara al instante.");
+        return;
+    }
+    if (i18n::chinese) {
+        paragraph("使用原本的米家帳號登入，伺服器地區必須與手機米家 App 一致；選錯地區時裝置清單會是空的，而不會顯示錯誤。");
+        paragraph("開啟「管理攝影機」，按「更新帳號裝置」，將攝影機或各鏡頭加入監看。程式會自動開始串流並記住排列。");
+        paragraph("影像與聲音經區域網路傳輸；小米雲端只用於登入、裝置清單、金鑰與設定。電腦及攝影機必須位於同一子網路。");
+        paragraph("上方「語言」可切換繁體中文與英文。拖曳選單列空白處可移動視窗，F11 切換全螢幕。");
+        return;
+    }
     paragraph("Sign in with your Mi account and pick the region your cameras are in. It has to be "
               "the region the Mi Home app uses: the wrong one gives an empty device list rather "
               "than an error, because Xiaomi keeps accounts in per-region shards.");
@@ -74,7 +89,7 @@ void drawGettingStarted() {
               "offers each of its lenses separately. The grid starts streaming as soon as a "
               "camera is added, and picks it up again by itself every time the app starts.");
 
-    ImGui::SeparatorText("Where the picture comes from");
+    ImGui::SeparatorText(i18n::tr("Where the picture comes from"));
 
     paragraph("Video and sound travel straight from the camera to this PC over the local network. "
               "Xiaomi's cloud is only used to sign in, list the devices, exchange the per-session "
@@ -83,7 +98,7 @@ void drawGettingStarted() {
               "peer-to-peer connections from anywhere else, and the discovery broadcast does not "
               "cross routers. A VPN or a routed VLAN will not do.");
 
-    ImGui::SeparatorText("Around the window");
+    ImGui::SeparatorText(i18n::tr("Around the window"));
 
     paragraph("There is no Windows title bar. The menu bar is the title bar, with minimize, "
               "maximize and close at its right end, and dragging the empty part of it moves the "
@@ -101,6 +116,37 @@ void drawGettingStarted() {
 }
 
 void drawControls() {
+    if (i18n::spanish) {
+        ImGui::SeparatorText("En directo");
+        static constexpr std::array keys{
+            Binding{"Tab / Mayús+Tab", "Seleccionar la cámara siguiente o anterior"},
+            Binding{"Rueda del ratón", "Zoom de 1x a 8x sobre el puntero"},
+            Binding{"Arrastrar con el botón izquierdo", "Desplazar la imagen ampliada"},
+            Binding{"Doble clic", "Restablecer el zoom o, a 1x, alternar la vista individual"},
+            Binding{"Clic en miniatura bajo la microSD", "Mostrar u ocultar el directo junto a la grabación"},
+            Binding{"Flechas", "Mover la lente si el modelo admite el control del motor"},
+            Binding{"C", "Mostrar u ocultar los controles"},
+            Binding{"A", "Escuchar o silenciar la cámara"},
+            Binding{"R / Mayús+R", "Iniciar o detener la grabación de una cámara o de todas"},
+            Binding{"Botón derecho", "Mantener pulsado para ampliar la zona bajo el puntero"},
+            Binding{"Alt + arrastrar", "Reordenar la cuadrícula"},
+        };
+        bindings("##gridkeys", keys);
+        ImGui::SeparatorText("Reproducción y ventana");
+        bullet("Espacio pausa y reanuda. En un MKV, las flechas avanzan o retroceden cinco segundos. En la SD cambian de clip.");
+        bullet("Ctrl+O abre una grabación. Ctrl+S guarda los ajustes. F11 alterna la pantalla completa y F1 abre o cierra la ayuda.");
+        return;
+    }
+    if (i18n::chinese) {
+        ImGui::SeparatorText("即時監看");
+        paragraph("Tab／Shift+Tab：切換鏡頭；F 或雙擊：放大單一鏡頭；Esc：返回多宮格；F11：全螢幕。");
+        paragraph("方向鍵或按住方向按鈕：操作支援的雲台；C：顯示／隱藏控制。Alt + 左鍵拖曳：調整排列。按住右鍵：局部放大。");
+        ImGui::SeparatorText("錄影及回放");
+        paragraph("R：單一鏡頭錄影；Shift+R：全部畫面錄影；A：監聽或靜音；Ctrl+O：開啟本機錄影；Ctrl+S：儲存設定。");
+        paragraph("本機錄影回放：空白鍵暫停／播放，左右方向鍵跳轉五秒；記憶卡回放：左右鍵切換影片片段，Shift+左右鍵跳轉十秒、空白鍵暫停／繼續（雲台版 2K Pro），Esc 返回即時畫面。");
+        paragraph("F1：開啟或關閉說明。部分型號的雲台、補光燈或回放功能可能尚未支援。");
+        return;
+    }
     ImGui::SeparatorText("Keyboard: the live grid");
 
     static constexpr std::array kGridKeys{
@@ -161,7 +207,9 @@ void drawControls() {
 
     static constexpr std::array kGridMouse{
         Binding{"Left click a tile", "Select that camera or recording track"},
-        Binding{"Double-click a tile", "Show only that camera or track, and go back"},
+        Binding{"Mouse wheel / left drag", "Zoom around the pointer / pan the enlarged image"},
+        Binding{"Double-click a tile", "Reset zoom first, then toggle single view at 1x"},
+        Binding{"Click a live thumbnail", "Toggle live video beside SD playback"},
         Binding{"Alt + left-drag a tile", "Change its position in the grid; the order is saved and restored"},
         Binding{"Hold the right button", "Magnify the picture around the pointer"},
         Binding{"Move while holding it", "Pan around the magnified picture"},
@@ -199,8 +247,30 @@ void drawControls() {
     bindings("##windowmouse", kWindowMouse);
 }
 
-void drawRecordingAndSound() {
-    ImGui::SeparatorText("Recording");
+void drawRecordingAndSound(App& app) {
+    if (i18n::spanish) {
+        paragraph("Pulsa R para guardar la transmisión seleccionada en un MKV local. Mayús+R guarda las vistas en directo en un solo archivo con varias pistas.");
+        paragraph("Solo se escucha una cámara a la vez. Pulsa A para cambiar la cámara activa y ajusta el volumen en el mezclador de Windows.");
+        paragraph("La tarjeta SD guarda las grabaciones de la propia cámara. En la Mi 360° 2K Pro puedes elegir día y hora, saltar diez segundos con Mayús y las flechas y reproducir a 1x, 4x o 16x. Las velocidades rápidas no incluyen sonido.");
+        aside("Consultar el espacio de la tarjeta y reproducir sus clips son funciones distintas. La reproducción desde la SD aún no está habilitada para las dos Dual de esta versión de prueba.");
+        if (ImGui::Button(i18n::tr("Open recordings folder"))) app.openRecordingsFolder();
+        return;
+    }
+    if (i18n::chinese) {
+        ImGui::SeparatorText("本機錄影");
+        paragraph("按 R 或控制面板的「錄影」開始／停止；Shift+R 可將多鏡頭及聲音錄成同步 MKV。錄影資料夾可在偏好設定變更。");
+        if (ImGui::Button("開啟錄影資料夾")) app.openRecordingsFolder();
+        paragraph("在「檔案 → 開啟錄影」可播放本機 MKV。");
+        ImGui::SeparatorText("記憶卡回放");
+        paragraph("在「檢視 → 攝影機記憶卡」選擇支援的鏡頭，再選日期、小時、影片片段。Ctrl 或 Shift 搭配滑鼠可多選，按右鍵儲存原始 MP4。");
+        paragraph("下方「跳至」可直接輸入時間（例如 14:30:15，或 2026-12-24 14:30），只輸入時間時以左側選取的日期為準。");
+        paragraph("雲台版 2K Pro（chuangmi.camera.021a04）可從片段中任意秒數開始播放，拖曳時間軸、「跳至」及 ±10 秒／±1 分按鈕都會精確定位到該秒前最近的關鍵影格。其他型號限制從片段開頭播放；副鏡頭可能逐段下載後播放。");
+        paragraph("雲台版 2K Pro 另可暫停／繼續播放（「暫停」按鈕或空白鍵）、切換 1x／4x／16x 倍速（倍速時攝影機不傳送聲音，16x 會抽格），並會讀取攝影機的事件索引：小時欄顯示該小時的事件片段數，片段依米家的分類標示畫面變動、有人移動等類型。事件類型在目錄讀完後逐日補上，期間仍可播放。");
+        ImGui::SeparatorText("聲音");
+        paragraph("A 或「監聽」播放選取攝影機的聲音，一次只能監聽一台。");
+        return;
+    }
+    ImGui::SeparatorText(i18n::tr("Recording"));
 
     paragraph("R, or Record on the pad, writes the selected camera's stream to a Matroska file in "
               "Videos\\XiaomiViewer. Streams -> Open recordings folder goes there; File > "
@@ -208,10 +278,11 @@ void drawRecordingAndSound() {
     paragraph("Nothing is re-encoded: the camera's own video and audio packets go into the "
               "container as they arrive. A recording is therefore exactly what the camera sent, at "
               "its own quality, and it costs a few percent of one core rather than a GPU encoder.");
-    paragraph("Record all live, or Shift+R, creates one Matroska file with a selectable video track "
-              "for every view that is live when the button is pressed. A dual-lens camera contributes "
-              "two video tracks but only one copy of its microphone audio. Players normally show one "
-              "video and audio track at a time; this is not a mosaic or a mixed soundtrack.");
+    paragraph("Record all live, or Shift+R, creates a session folder with one Matroska file "
+              "per live view, including one file per lens. Each file has camera audio if enabled "
+              "and received. The same microphone may be present in both files of a dual camera. "
+              "Streams -> Record all in one MKV retains the alternative multi-track recording "
+              "with one audio track per physical camera.");
     paragraph("That track list is fixed by the Matroska header. A camera that becomes live later "
               "waits for the next global recording, while a snapshotted camera keeps its tracks "
               "through reconnect gaps. If a camera had not delivered audio before the header was "
@@ -240,9 +311,8 @@ void drawRecordingAndSound() {
               "the ones after it, in real time. Tick Sound to hear it as well. Hold the right "
               "button over the picture to magnify it, the same as on the live grid. Back to live, "
               "or Escape, closes the card and returns to the live grid.");
-    paragraph("Opening a card stops the live grid first, and leaving the screen brings it back. A "
-              "camera serves one peer-to-peer session comfortably, and a second one would only "
-              "argue with the first over the same link.");
+    paragraph("Opening a card pauses all lenses of that camera. Other live cameras appear below "
+              "the timeline. Back to live restores the paused views.");
 
     paragraph("A few of its habits are the camera's rules rather than this program's:");
     bullet("A clip can only be played from its own first second. Recording runs in clips of about "
@@ -257,6 +327,16 @@ void drawRecordingAndSound() {
     bullet("The second lens is fetched clip by clip rather than streamed, so it pauses a moment "
            "before each minute while the file arrives. That is deliberate: the camera will "
            "stream that picture only intermittently, while it hands the file over every time.");
+        bullet("The 2K Pro PTZ (chuangmi.camera.021a04) is offered as well. It offers UDP only, so "
+            "the bridge reorders the RDT channel itself, and it starts playback inside a clip: on "
+            "that model the bar, Go to and the step buttons land on the second asked for, and "
+            "Shift+Left and Shift+Right step 10 seconds. Its request shape matches Mi Home's camera "
+            "plugin and was measured against a real camera.");
+        bullet("On the 2K Pro, Pause or Space holds the picture and Continue plays on from that "
+            "second. 1x, 4x and 16x set the playback rate; the camera sends no sound above 1x and "
+            "thins 16x towards keyframes. Its per-day event index is read after the catalogue, a day at a time, so the "
+            "hour list counts the clips with a detection and each clip is labelled with what was "
+            "seen -- motion, a person moving and so on -- the way Mi Home labels them.");
         bullet("The CW400, C400, C301, C701, CW500 and global CW300 are offered. The requests were recovered from "
             "published firmware for the CW400 and CW500. C400 follows the same playback path in this "
             "build but its hardware coverage is model-specific; C301 and C701 were measured against real "
@@ -271,7 +351,7 @@ void drawRecordingAndSound() {
           "camera stored them, into the same folder as live recordings.");
     ImGui::Dummy(ImVec2(0, 8));
 
-    ImGui::SeparatorText("Listening");
+    ImGui::SeparatorText(i18n::tr("Listening"));
 
     paragraph("A, or Listen on the pad, plays the selected camera's microphone. One camera is "
               "audible at a time: pressing A on another moves the sound rather than adding to it, "
@@ -284,7 +364,23 @@ void drawRecordingAndSound() {
 }
 
 void drawCameras() {
-    ImGui::SeparatorText("The Cameras screen");
+    if (i18n::spanish) {
+        paragraph("En Gestionar cámaras puedes añadir o quitar vistas, elegir la calidad y cambiar el transporte. Usa el modo automático salvo que necesites forzar TCP.");
+        paragraph("En Ajustes de cámara elige el dispositivo y pulsa Actualizar para leer sus valores. Solo se muestran los ajustes reconocidos que devuelve la cámara.");
+        bullet("Comprueba los cambios en Xiaomi Home. Los interruptores se aplican de inmediato.");
+        bullet("C300 Dual y CW100 Dual (experimental): en Cámaras, pulsa Actualizar y añade la lente 2. Usa la distribución automática para ver todas las vistas. Comprueba que las dos imágenes son distintas. Si la segunda no funciona, quita solo su vista.");
+        bullet("C300 Dual: usa las flechas en la lente 1 para girar la cámara (experimental). La lente 2 y las dos lentes de la CW100 Dual son fijas.");
+        aside("Ambas vistas comparten los ajustes de la cámara. Esta prueba solo afecta al directo, no a la reproducción de la SD.");
+        return;
+    }
+    if (i18n::chinese) {
+        paragraph("「管理攝影機」可更新帳號裝置、加入或移除鏡頭，以及重新連線。每台可設定畫質與傳輸方式；通常使用自動，UDP 被封鎖時可試 TCP。");
+        paragraph("「攝影機設定」依型號顯示其支援的夜視、人形追蹤、變焦、錄影及儲存相關項目。未支援的項目不會顯示。");
+        paragraph("畫質選單中的「測試各畫質等級」可逐一測試等級 0 到 5，量測解碼尺寸、編碼與傳輸方式；「擷取」會把原始 H.265 存到錄影資料夾的 Raw captures。擷取檔可能包含私人影像，請勿上傳，只分享複製的文字結果。");
+        paragraph("格式化記憶卡將清除所有錄影，請謹慎操作。");
+        return;
+    }
+    ImGui::SeparatorText(i18n::tr("The Cameras screen"));
 
     paragraph("Refresh from account lists what the account can see. Adding a camera puts a tile on "
               "the grid and starts streaming it; removing one takes the tile away and leaves the "
@@ -306,7 +402,7 @@ void drawCameras() {
     aside("Transport can be forced to UDP or TCP for a network that mishandles one of them. Auto "
           "prefers UDP for HLC7; an explicit choice wins.");
 
-    ImGui::SeparatorText("The Settings screen");
+    ImGui::SeparatorText(i18n::tr("The Settings screen"));
 
     paragraph("What is shown here is the camera's own MIoT specification: night vision, HDR, image "
               "flip, motion detection and its sensitivity, tracking, the fill light, the siren, "
@@ -331,7 +427,24 @@ void drawCameras() {
 }
 
 void drawTroubleshooting(App& app) {
-    ImGui::SeparatorText("Nothing connects at all");
+    if (i18n::spanish) {
+        paragraph("Si faltan cámaras, comprueba la cuenta y la región de Xiaomi Home. Si no hay imagen, comprueba que el equipo y las cámaras se ven en la red local y cierra las demás vistas en directo.");
+        paragraph("Si falla una sola cámara, prueba a reconectarla o cambia el perfil de calidad. Si no se leen los ajustes, recopila un diagnóstico de ese modelo.");
+        if (ImGui::Button(i18n::tr("Open configuration folder"))) {
+            ::ShellExecuteW(nullptr, L"open", AppConfig::directory().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        }
+        if (ImGui::Button(i18n::tr("Open recordings folder"))) app.openRecordingsFolder();
+        return;
+    }
+    if (i18n::chinese) {
+        paragraph("無法連線時，先確認攝影機在線、電腦與攝影機同一子網路，並允許 Windows 防火牆的程式通訊。");
+        paragraph("裝置清單為空：確認米家地區與帳號一致，重新整理清單。");
+        paragraph("雲台無法轉動：先關閉手機米家即時監看，再確認型號是否支援；必要時重新連線並收集診斷。");
+        paragraph("程式紀錄與錄影資料夾可協助確認問題。");
+        if (ImGui::Button("開啟錄影資料夾")) app.openRecordingsFolder();
+        return;
+    }
+    ImGui::SeparatorText(i18n::tr("Nothing connects at all"));
 
     paragraph("Windows Firewall has to let this app receive UDP. Discovery and the handshake both "
               "send from an ephemeral port and get their answer from a different port on the "
@@ -343,7 +456,7 @@ void drawTroubleshooting(App& app) {
               "dismissed, Windows recorded the refusal as a block rule, and a block rule beats an "
               "allow rule added afterwards, so that one has to be deleted first.");
 
-    ImGui::SeparatorText("One camera will not connect");
+    ImGui::SeparatorText(i18n::tr("One camera will not connect"));
 
     bullet("The log tells a camera that is switched off from replies being dropped: nothing "
            "answering at all reads as nothing on the subnet answering, while a camera that has "
@@ -353,7 +466,7 @@ void drawTroubleshooting(App& app) {
            "so, rather than failing silently.");
     ImGui::Dummy(ImVec2(0, 8));
 
-    ImGui::SeparatorText("The camera will not move");
+    ImGui::SeparatorText(i18n::tr("The camera will not move"));
 
     paragraph("With another session open to the same camera, the Mi Home app for instance, motor "
               "commands are accepted and then ignored. The picture keeps arriving, so this looks "
@@ -363,13 +476,13 @@ void drawTroubleshooting(App& app) {
           "goes is the camera's decision: roughly 16 degrees on a CW400 against under 2 on a "
           "CW500. On a dual-lens camera only the primary lens has a motor.");
 
-    ImGui::SeparatorText("The device list is empty");
+    ImGui::SeparatorText(i18n::tr("The device list is empty"));
 
     paragraph("Almost always the wrong region. Xiaomi keeps accounts in per-region shards and "
               "answers a query to the wrong one with an empty list rather than an error, so pick "
               "the region the Mi Home app uses and refresh again.");
 
-    ImGui::SeparatorText("Where to look");
+    ImGui::SeparatorText(i18n::tr("Where to look"));
 
     paragraph("View -> Log shows what the app is doing as it happens, and the same lines are "
               "written to xiaomi-viewer.log in %APPDATA%\\XiaomiViewer, beside config.json. That "
@@ -382,18 +495,33 @@ void drawTroubleshooting(App& app) {
               "and is available even before signing in. It is off by default, and your "
               "choice is remembered on the next launch.");
 
-    if (ImGui::Button("Open configuration folder", ImVec2(230, 0))) {
+    if (ImGui::Button(i18n::tr("Open configuration folder"), ImVec2(230, 0))) {
         ::ShellExecuteW(nullptr, L"open", AppConfig::directory().c_str(), nullptr, nullptr,
                         SW_SHOWNORMAL);
     }
     ImGui::SameLine();
-    if (ImGui::Button("Open recordings folder", ImVec2(230, 0))) {
+    if (ImGui::Button(i18n::tr("Open recordings folder"), ImVec2(230, 0))) {
         app.openRecordingsFolder();
     }
 }
 
 void drawDiagnosticsHelp(App& app) {
-    ImGui::SeparatorText("Collecting for an unsupported camera");
+    if (i18n::spanish) {
+        paragraph("Inicia sesión y abre Ayuda > Diagnóstico de cámara. Actualiza la lista y selecciona el modelo exacto. Cierra el directo de Mi Home, detén la grabación de esa cámara y cierra la reproducción de la SD.");
+        paragraph("Pulsa Recopilar diagnóstico. La vista se pausará durante la prueba y se reanudará al terminar. El informe queda en este equipo.");
+        ImGui::BeginDisabled(!app.signedIn());
+        if (ImGui::Button(i18n::tr("Open camera diagnostics"))) app.openCameraDiagnostics();
+        ImGui::EndDisabled();
+        paragraph("Abre la carpeta, revisa cada archivo y completa owner-report.txt antes de volver a comprimirlo. El registro puede incluir otras cámaras y el catálogo de la SD puede revelar actividad. No compartas credenciales ni datos privados.");
+        return;
+    }
+    if (i18n::chinese) {
+        paragraph("從「說明 → 攝影機診斷」選取要測試的攝影機。勾選記憶卡影片索引可讀取儲存通道；不會下載影音或格式化記憶卡。");
+        paragraph("診斷時會暫停該攝影機串流。輸出資料不會自動上傳；分享前請檢查並移除個人資訊。");
+        paragraph("提供型號、韌體版本以及診斷結果，有助於研究新攝影機的控制及回放相容性。");
+        return;
+    }
+    ImGui::SeparatorText(i18n::tr("Collecting for an unsupported camera"));
     paragraph("Help -> Camera diagnostics opens the camera list from the signed-in Xiaomi account, "
               "including unsupported models and cameras not added to the grid. Refresh the list, "
               "select a camera and choose Collect diagnostics. The region must match Mi Home.");
@@ -402,12 +530,12 @@ void drawDiagnosticsHelp(App& app) {
               "selected camera and close SD playback before collecting. Cancellation waits for "
               "the current network request to finish. Closing this app also requests cancellation.");
     ImGui::BeginDisabled(!app.signedIn());
-    if (ImGui::Button("Open camera diagnostics")) {
+    if (ImGui::Button(i18n::tr("Open camera diagnostics"))) {
         app.openCameraDiagnostics();
     }
     ImGui::EndDisabled();
 
-    ImGui::SeparatorText("Privacy and sharing");
+    ImGui::SeparatorText(i18n::tr("Privacy and sharing"));
     paragraph("The ZIP contains model/specification data, read-only property results, transport "
               "negotiation, command/RDT observations and bounded media headers. It does not "
               "contain the configuration, account credentials, session keys or video/audio payloads. "
@@ -419,7 +547,7 @@ void drawDiagnosticsHelp(App& app) {
     paragraph("Open bundle folder after collection, fill in owner-report.txt, and re-zip the folder "
               "to include the edits. Reports are stored under %APPDATA%\\XiaomiViewer\\Diagnostics. "
               "A partial report is useful even when the camera cannot connect.");
-    ImGui::SeparatorText("When more evidence is needed");
+    ImGui::SeparatorText(i18n::tr("When more evidence is needed"));
     paragraph("This is a viewer-side capture, not a PCAP of Mi Home. A different transport, "
               "undecodable framing or a missing reply may need an official firmware image, an "
               "authorised plugin package or a focused owner-controlled phone/network capture. "
@@ -429,11 +557,28 @@ void drawDiagnosticsHelp(App& app) {
 }
 
 void drawAbout() {
+    if (i18n::spanish) {
+        ImGui::SeparatorText("Xiaomi Camera Viewer");
+        ImGui::Text("Versión %s (%s)", XV_VERSION, XV_ARCHITECTURE);
+        ImGui::TextWrapped("R35 · Voz remota experimental · Base %s", XV_GIT_COMMIT);
+        ImGui::TextLinkOpenURL("Proyecto en GitHub", "https://github.com/lubos-hnanicek/xiaomi-camera-viewer");
+        bullet("Ctrl + Mayús + F5 vuelve a dibujar la ventana sin reconectar las cámaras.");
+        ImGui::SeparatorText("Privacidad");
+        paragraph("En modo Local, el vídeo y el audio viajan por la red local. En modo Online (CS2), y cuando Auto usa CS2, el vídeo y el audio remoto opcional viajan mediante el relay. El inicio de sesión, la lista de dispositivos y los ajustes de cámara usan los servidores de Xiaomi. El token de la cuenta se guarda cifrado con tu cuenta de Windows.");
+        paragraph("La búsqueda de actualizaciones consulta GitHub. Instalar la versión oficial puede sustituir las modificaciones locales.");
+        ImGui::SeparatorText("Créditos");
+        paragraph("El protocolo se basa en go2rtc de Alexey Khit, con licencia MIT. Consulta THIRD-PARTY-NOTICES.md para conocer las demás licencias.");
+        ImGui::TextLinkOpenURL("go2rtc", "https://github.com/AlexxIT/go2rtc");
+        ImGui::TextLinkOpenURL("Política de privacidad de Xiaomi", "https://privacy.mi.com/all/en_US");
+        aside("Proyecto independiente, sin afiliación ni soporte oficial de Xiaomi.");
+        return;
+    }
+    if (i18n::chinese) paragraph("以下作者、授權與技術資訊保留英文原文。");
     ImGui::SeparatorText("Xiaomi Camera Viewer");
 
-    ImGui::Text("Version %s", XV_VERSION);
-    ImGui::Text("Architecture %s", XV_ARCHITECTURE);
-    ImGui::Text("Commit %s", XV_GIT_COMMIT);
+    ImGui::Text(i18n::tr("Version %s"), XV_VERSION);
+    ImGui::Text(i18n::tr("Architecture %s"), XV_ARCHITECTURE);
+    ImGui::Text(i18n::tr("Commit %s"), XV_GIT_COMMIT);
     ImGui::TextColored(theme::kMuted, "Bridge %s", Bridge::instance().version().c_str());
     ImGui::TextColored(theme::kMuted, "Dear ImGui %s", ImGui::GetVersion());
     ImGui::TextLinkOpenURL("GitHub project", "https://github.com/lubos-hnanicek/xiaomi-camera-viewer");
@@ -443,11 +588,11 @@ void drawAbout() {
               "support for the CW300, C301, C701 and CW700S. One executable, no Docker, no WSL, no "
               "browser.");
 
-    ImGui::SeparatorText("Privacy");
+    ImGui::SeparatorText(i18n::tr("Privacy"));
 
     bullet("Signing in, listing cameras and reading or writing settings go to Xiaomi's servers in "
            "the region you pick, and are handled by Xiaomi under their privacy policy.");
-    bullet("Video and audio travel directly between the cameras and this PC.");
+    bullet("In Local mode, video and audio travel directly between the cameras and this PC. Online CS2 (including Auto fallback) carries video and optional audio through the relay.");
     bullet("There is no telemetry or crash reporting. By default, the app checks GitHub for a "
            "newer stable release after launch and shows an update button if one is available. "
            "This can be disabled in File -> Configuration; manual checks still work. No "
@@ -456,7 +601,7 @@ void drawAbout() {
            "so another account cannot read it.");
     ImGui::Dummy(ImVec2(0, 10));
 
-    ImGui::SeparatorText("Credits");
+    ImGui::SeparatorText(i18n::tr("Credits"));
 
     paragraph("The Xiaomi protocol implementation is derived from go2rtc by Alexey Khit, under the "
               "MIT license. This project would not exist without that reverse-engineering work. "
@@ -487,7 +632,7 @@ void drawHelpWindow(App& app, bool& open, const char*& tab) {
     ImGui::SetNextWindowSizeConstraints(ImVec2(unit * 34.0f, unit * 24.0f),
                                         ImVec2(FLT_MAX, FLT_MAX));
 
-    if (!ImGui::Begin("Help", &open)) {
+    if (!ImGui::Begin(i18n::tr("Help"), &open)) {
         ImGui::End();
         return;
     }
@@ -506,7 +651,7 @@ void drawHelpWindow(App& app, bool& open, const char*& tab) {
     };
 
     if (ImGui::BeginTabBar("##helptabs", ImGuiTabBarFlags_None)) {
-        if (ImGui::BeginTabItem(kHelpTabStart, nullptr, flagsFor(kHelpTabStart))) {
+        if (ImGui::BeginTabItem(i18n::tr(kHelpTabStart), nullptr, flagsFor(kHelpTabStart))) {
             if (page("##start")) {
                 drawGettingStarted();
             }
@@ -514,7 +659,7 @@ void drawHelpWindow(App& app, bool& open, const char*& tab) {
             ImGui::EndTabItem();
         }
 
-        if (ImGui::BeginTabItem(kHelpTabControls, nullptr, flagsFor(kHelpTabControls))) {
+        if (ImGui::BeginTabItem(i18n::tr(kHelpTabControls), nullptr, flagsFor(kHelpTabControls))) {
             if (page("##controls")) {
                 drawControls();
             }
@@ -522,15 +667,15 @@ void drawHelpWindow(App& app, bool& open, const char*& tab) {
             ImGui::EndTabItem();
         }
 
-        if (ImGui::BeginTabItem(kHelpTabRecording, nullptr, flagsFor(kHelpTabRecording))) {
+        if (ImGui::BeginTabItem(i18n::tr(kHelpTabRecording), nullptr, flagsFor(kHelpTabRecording))) {
             if (page("##recording")) {
-                drawRecordingAndSound();
+                drawRecordingAndSound(app);
             }
             ImGui::EndChild();
             ImGui::EndTabItem();
         }
 
-        if (ImGui::BeginTabItem(kHelpTabCameras, nullptr, flagsFor(kHelpTabCameras))) {
+        if (ImGui::BeginTabItem(i18n::tr(kHelpTabCameras), nullptr, flagsFor(kHelpTabCameras))) {
             if (page("##cameras")) {
                 drawCameras();
             }
@@ -538,7 +683,7 @@ void drawHelpWindow(App& app, bool& open, const char*& tab) {
             ImGui::EndTabItem();
         }
 
-        if (ImGui::BeginTabItem(kHelpTabTrouble, nullptr, flagsFor(kHelpTabTrouble))) {
+        if (ImGui::BeginTabItem(i18n::tr(kHelpTabTrouble), nullptr, flagsFor(kHelpTabTrouble))) {
             if (page("##trouble")) {
                 drawTroubleshooting(app);
             }
@@ -546,7 +691,7 @@ void drawHelpWindow(App& app, bool& open, const char*& tab) {
             ImGui::EndTabItem();
         }
 
-        if (ImGui::BeginTabItem(kHelpTabDiagnostics, nullptr, flagsFor(kHelpTabDiagnostics))) {
+        if (ImGui::BeginTabItem(i18n::tr(kHelpTabDiagnostics), nullptr, flagsFor(kHelpTabDiagnostics))) {
             if (page("##diagnosticshelp")) {
                 drawDiagnosticsHelp(app);
             }
@@ -554,7 +699,7 @@ void drawHelpWindow(App& app, bool& open, const char*& tab) {
             ImGui::EndTabItem();
         }
 
-        if (ImGui::BeginTabItem(kHelpTabAbout, nullptr, flagsFor(kHelpTabAbout))) {
+        if (ImGui::BeginTabItem(i18n::tr(kHelpTabAbout), nullptr, flagsFor(kHelpTabAbout))) {
             if (page("##about")) {
                 drawAbout();
             }
@@ -573,8 +718,8 @@ void drawProgramUpdateDialog(App& app, bool& open) {
     auto& update = app.programUpdate();
     const auto& status = update.status();
     using State = ProgramUpdate::State;
-    if (!ImGui::IsPopupOpen("Program update")) {
-        ImGui::OpenPopup("Program update");
+    if (!ImGui::IsPopupOpen(i18n::tr("Program update"))) {
+        ImGui::OpenPopup(i18n::tr("Program update"));
     }
     const float unit = ImGui::GetFontSize();
     ImGui::SetNextWindowPos(ImGui::GetMainViewport()->GetWorkCenter(), ImGuiCond_Appearing,
@@ -582,28 +727,28 @@ void drawProgramUpdateDialog(App& app, bool& open) {
     ImGui::SetNextWindowSize(ImVec2(unit * 48, unit * 30), ImGuiCond_Appearing);
     ImGui::SetNextWindowSizeConstraints(ImVec2(unit * 48, unit * 30),
                                         ImVec2(unit * 48, unit * 30));
-    if (!ImGui::BeginPopupModal("Program update", nullptr, ImGuiWindowFlags_NoResize)) {
+    if (!ImGui::BeginPopupModal(i18n::tr("Program update"), nullptr, ImGuiWindowFlags_NoResize)) {
         return;
     }
-    ImGui::Text("Installed version: %s (%s)", XV_VERSION, XV_ARCHITECTURE);
+    ImGui::Text(i18n::tr("Installed version: %s (%s)"), XV_VERSION, XV_ARCHITECTURE);
     if (!status.version.empty()) {
-        ImGui::Text("Latest stable version: %s", status.version.c_str());
+        ImGui::Text(i18n::tr("Latest stable version: %s"), status.version.c_str());
     }
     if (status.state == State::Available) {
-        ImGui::SeparatorText("Changelog");
+        ImGui::SeparatorText(i18n::tr("Changelog"));
         if (ImGui::BeginChild("##updatechangelog", ImVec2(0, unit * 17), ImGuiChildFlags_Borders)) {
             ImGui::TextWrapped("%s", status.changelog.empty() ?
                 "This release has no changelog." : status.changelog.c_str());
         }
         ImGui::EndChild();
-        ImGui::TextWrapped("Download %s and update this application folder? The viewer will close "
-                           "and restart, stopping active recordings. Your account, settings and "
-                           "recordings are preserved.", ui::humanBytes(status.total).c_str());
-        if (ImGui::Button("Download and update")) {
+        ImGui::TextWrapped(i18n::tr("Download %s and update this application folder? The viewer will close "
+                                    "and restart, stopping active recordings. Your account, settings and "
+                                    "recordings are preserved."), ui::humanBytes(status.total).c_str());
+        if (ImGui::Button(i18n::tr("Download and update"))) {
             update.confirm();
         }
         ImGui::SameLine();
-        if (ImGui::Button("Not now")) {
+        if (ImGui::Button(i18n::tr("Not now"))) {
             update.cancel();
             open = false;
             ImGui::CloseCurrentPopup();
@@ -620,7 +765,7 @@ void drawProgramUpdateDialog(App& app, bool& open) {
                         ui::humanBytes(status.total).c_str());
         }
         ImGui::BeginDisabled(status.state == State::Installing);
-        if (ImGui::Button("Cancel")) {
+        if (ImGui::Button(i18n::tr("Cancel"))) {
             update.cancel();
             open = false;
             ImGui::CloseCurrentPopup();
@@ -634,7 +779,7 @@ void drawProgramUpdateDialog(App& app, bool& open) {
         } else {
             ImGui::TextWrapped("%s", status.step.c_str());
         }
-        if (ImGui::Button("Close")) {
+        if (ImGui::Button(i18n::tr("Close"))) {
             open = false;
             ImGui::CloseCurrentPopup();
         }

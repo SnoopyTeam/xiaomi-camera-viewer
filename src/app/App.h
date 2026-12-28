@@ -65,6 +65,7 @@ private:
 // One camera tile: its configuration, the worker feeding it, the texture it
 // draws from, and its settings client.
 struct CameraStream {
+    bool pausedForSd = false;
     CameraConfig config;
     std::unique_ptr<StreamWorker> worker;
     VideoFrameTexture texture;
@@ -214,6 +215,7 @@ public:
     void restartStream(
         CameraStream& stream,
         std::optional<std::filesystem::path> rawCapturePath = std::nullopt);
+    void testAutoReturn(CameraStream& stream);
     [[nodiscard]] bool startRawVideoCapture(CameraStream& stream, const std::string& profile);
     void stopRawVideoCapture(CameraStream& stream);
 
@@ -222,12 +224,10 @@ public:
     // what the camera sent.
     void toggleRecording(CameraStream& stream);
     [[nodiscard]] bool recording(const CameraStream& stream) const;
-    void toggleGlobalRecording();
+    void toggleGlobalRecording(bool multiTrack = false);
     void stopGlobalRecording();
-    [[nodiscard]] GlobalRecorder::Status globalRecordingStatus() const {
-        return globalRecorder_.status();
-    }
-    [[nodiscard]] bool globalRecordingActive() const { return globalRecorder_.active(); }
+    [[nodiscard]] GlobalRecorder::Status globalRecordingStatus() const;
+    [[nodiscard]] bool globalRecordingActive() const;
     [[nodiscard]] bool globalRecordingAvailable() const;
     [[nodiscard]] bool globallyRecording(const CameraStream& stream) const;
     void openRecordingsFolder() const;
@@ -323,6 +323,7 @@ private:
         UiFont type;
         std::string name;
         ImFont* font;
+        bool chinese;
     };
 
     static LRESULT CALLBACK windowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
@@ -340,7 +341,7 @@ private:
     bool setupImGui();
     void teardownImGui();
 
-    void frame();
+    HRESULT frame(bool restoring);
 
     // The shortcuts that belong to the whole app rather than to one screen.
     // ImGui draws a menu item's shortcut as a label and does nothing else with
@@ -376,7 +377,7 @@ private:
 
     Screen screen_ = Screen::Login;
     bool running_ = true;
-    bool occluded_ = false;
+    bool restorePending_ = false;
     UINT pendingWidth_ = 0;
     UINT pendingHeight_ = 0;
 
@@ -404,6 +405,14 @@ private:
     // be gone before the player it feeds is.
     AudioPlayer audio_;
     GlobalRecorder globalRecorder_;
+    struct SeparateRecording {
+        std::string title;
+        std::unique_ptr<GlobalRecorder> recorder;
+    };
+    // These outlive streams_, whose workers reference each recorder.
+    std::vector<SeparateRecording> separateRecorders_;
+    std::string separateGroupError_;
+    std::string separateGroupName_;
     RecordingPlayer playback_;
     SdPlayer sdPlayer_;
     VideoFrameTexture sdTexture_;
@@ -423,7 +432,7 @@ private:
     int playbackSelected_ = 0;
     bool playbackFocused_ = false;
     bool playbackSuspendedLive_ = false;
-    bool sdSuspendedLive_ = false;
+    void switchSdLive(const std::string& cardDid);
     std::string playbackError_;
     // The help page the menu asked for, or null to leave the window where it was.
     const char* helpTab_ = nullptr;

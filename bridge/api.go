@@ -16,6 +16,7 @@ import (
 	"github.com/spec8472/xiaomi-viewer/bridge/internal/cloud"
 	"github.com/spec8472/xiaomi-viewer/bridge/internal/lan"
 	"github.com/spec8472/xiaomi-viewer/bridge/internal/miss/cs2"
+	"github.com/spec8472/xiaomi-viewer/bridge/internal/recordings"
 	"github.com/spec8472/xiaomi-viewer/bridge/internal/stream"
 )
 
@@ -25,8 +26,9 @@ import (
 var Version = "0.0.0-dev"
 
 var (
-	registry    = cloud.NewRegistry()
-	dualStreams = stream.NewSharedPool()
+	registry          = cloud.NewRegistry()
+	dualStreams       = stream.NewSharedPool()
+	remoteDualStreams = stream.NewSharedPool()
 
 	// The login conversation spans several calls, but the region is only known
 	// at the start, so it is parked here until the account can be completed.
@@ -97,6 +99,20 @@ func handleCall(method string, request []byte) []byte {
 		return handleAccountForget(request)
 	case "device.list":
 		return handleDeviceList(request)
+	case "device.transportFacts":
+		var req struct {
+			User string `json:"user_id"`
+			Did  string `json:"did"`
+		}
+		if json.Unmarshal(request, &req) != nil || req.Did == "" || req.User == "" {
+			return errString("invalid diagnostics request")
+		}
+		acc, err := registry.Get(req.User)
+		if err != nil {
+			return okResponse(map[string]any{"available": false})
+		}
+		facts, ok := acc.LastTransport(req.Did)
+		return okResponse(map[string]any{"available": ok, "facts": facts})
 	case "device.diagnostics":
 		return handleDeviceDiagnostics(request)
 	case "miot.get":
@@ -403,14 +419,252 @@ func handleMiotAction(request []byte) []byte {
 // --- Media plane ------------------------------------------------------------
 
 type openRequest struct {
-	UserID    string `json:"user_id"`
-	Did       string `json:"did"`
-	Model     string `json:"model"`
-	IP        string `json:"ip"`
-	Channel   string `json:"channel"`
-	Quality   string `json:"quality"`
-	Transport string `json:"transport"`
-	Audio     bool   `json:"audio"`
+	PreferRelay   bool   `json:"prefer_relay"`
+	Connection    string `json:"connection"`
+	RemoteQuality string `json:"remote_quality"`
+	RemoteAudio   bool   `json:"remote_audio"`
+	RelayTest     bool   `json:"relay_test"`
+	NativeSD      bool   `json:"native_sd"`
+	RemoteSD      bool   `json:"remote_sd"`
+	UserID        string `json:"user_id"`
+	Did           string `json:"did"`
+	Model         string `json:"model"`
+	IP            string `json:"ip"`
+	Channel       string `json:"channel"`
+	Quality       string `json:"quality"`
+	Transport     string `json:"transport"`
+	Audio         bool   `json:"audio"`
+}
+
+// A remote PTZ request may address only the motorised primary lens of a
+// camera authenticated for the grid. A manual relay test never gets this capability.
+func remotePtzModel(model, channel string) bool {
+	if channel != "" && channel != "0" {
+		return false
+	}
+	switch model {
+	case "chuangmi.camera.021a04", "chuangmi.camera.072ae2", "isa.camera.hlc8a":
+		return true
+	}
+	return false
+}
+
+func remoteTalkModel(model, channel string, audio bool) bool {
+	if !audio || (channel != "" && channel != "0") {
+		return false
+	}
+	switch model {
+	case "chuangmi.camera.021a04", "chuangmi.camera.072ae2", "chuangmi.camera.075ae1", "isa.camera.hlc8a":
+		return true
+	}
+	return false
+}
+
+// Counts distinct starts for a secondary catalogue without exposing recording dates.
+func lens2IndexCounts(primary, secondary []recordings.Clip) map[string]any {
+	starts := make(map[int64]bool, len(primary))
+	for _, clip := range primary {
+		starts[clip.Start] = true
+	}
+	distinct := 0
+	for _, clip := range secondary {
+		if !starts[clip.Start] {
+			distinct++
+		}
+	}
+	return map[string]any{"primary": len(primary), "secondary": len(secondary), "distinct": distinct}
+}
+
+// Only offer starts not present in the primary index. The displayed view
+// still needs physical validation; identical starts cannot disambiguate a reply.
+func distinctSecondaryClips(primary, secondary []recordings.Clip) ([]recordings.Clip, map[int64]bool) {
+	shared := make(map[int64]bool, len(primary))
+	for _, c := range primary {
+		shared[c.Start] = true
+	}
+	starts := make(map[int64]bool, len(secondary))
+	clips := make([]recordings.Clip, 0, len(secondary))
+	for _, c := range secondary {
+		if c.Start > 0 && c.Duration > 0 && !shared[c.Start] && !starts[c.Start] {
+			starts[c.Start] = true
+			clips = append(clips, c)
+		}
+	}
+	return clips, starts
+}
+
+func remoteGridCommandAllowed(s *stream.Session, method string) bool {
+	if s.RemoteSD {
+		// Explicit read-only catalogue/file session. No live controls,
+		// playback commands, raw requests, events, or changes to the card.
+		return method == "stats" || method == "recordings.list" || method == "recordings.file" ||
+			(s.RemoteSDLensProbe && (method == "recordings.lens2Info" ||
+				method == "recordings.peer.list" || method == "recordings.peer.file"))
+	}
+	switch method {
+	case "stats":
+		return true
+	case "ptz.step":
+		return s.RemotePTZ
+	case "talk.start", "talk.frame", "talk.stop":
+		return s.RemoteTalk
+	}
+	return false
+}
+
+// Grid mode is deliberately separate from the LAN transport selector.
+func relayGridOptions(r openRequest) (channel, quality string, ok bool) {
+	if r.NativeSD || r.RemoteSD || (r.Connection != "online" && r.Connection != "auto") {
+		return
+	}
+	r.Audio = false
+	r.RemoteAudio = false // grid opt-in is handled by openRelayGrid, not the silent test
+	r.Quality = r.RemoteQuality
+	return relayTestOptions(r)
+}
+
+// Only the C300 Dual is admitted for experimental remote storage channel 10.
+// Keep the verified R42 media channel and select storage independently.
+func relaySDOptions(r openRequest) (channel, quality string, ok bool) {
+	if !r.RemoteSD || r.Connection != "online" || r.NativeSD || r.RelayTest ||
+		r.PreferRelay || r.Audio || r.RemoteAudio ||
+		(r.Channel != "" && r.Channel != "0" && !(r.Model == "chuangmi.camera.072ae2" && r.Channel == "1")) {
+		return
+	}
+	r.RemoteSD = false
+	r.Quality = "sd"
+	return relayTestOptions(r)
+}
+
+// Called only after relaySDOptions and the account/model lookup succeed.
+func relaySDStorageChannel(r openRequest) uint32 {
+	if r.RemoteSD && r.Model == "chuangmi.camera.072ae2" && r.Channel == "1" {
+		return 10
+	}
+	return 0
+}
+
+func openRelayGrid(acc *cloud.Account, req openRequest) (*stream.Session, []byte) {
+	fail := func(code string) (*stream.Session, []byte) { return nil, errString("%s", code) }
+	channel, quality, ok := relayGridOptions(req)
+	if req.RemoteSD {
+		channel, quality, ok = relaySDOptions(req)
+	}
+	if !ok {
+		return nil, permanentError("CS2-00: unsupported camera or remote mode")
+	}
+	// Always use the model and peer material returned for this account.
+	d, e := lookupCamera(acc, req.Did)
+	if e != nil || d.Model != req.Model {
+		return fail("CS2-00: camera not available in account")
+	}
+	sess, e := acc.MissVendor(d.Did)
+	if e != nil || sess.Vendor != "cs2" || sess.DevicePublic == "" || sess.Sign == "" {
+		return fail("CS2-01: remote negotiation failed")
+	}
+	cfg := stream.Config{Remote: true, PeerID: sess.UID, Init: sess.Init, Model: d.Model,
+		Channel: channel, Quality: quality, Audio: req.RemoteAudio, DevicePublic: sess.DevicePublic,
+		ClientPrivate: sess.ClientPrivate, ClientPublic: sess.ClientPublic, Sign: sess.Sign}
+	// Dual cameras share a single remote physical session, as on LAN, but
+	// never attach to an existing LAN session. The first lens may be either one.
+	dual := isDualLensModel(d.Model) && !req.RemoteSD
+	var s *stream.Session
+	if dual {
+		key := strings.Join([]string{req.UserID, d.Did, d.Model, "relay"}, "\x00")
+		s, e = remoteDualStreams.Open(key, cfg)
+	} else {
+		s, e = stream.Open(cfg)
+	}
+	if e != nil {
+		var stage cs2.RelayError
+		if errors.As(e, &stage) {
+			return fail(string(stage))
+		}
+		var greeting *cs2.GreetingFailure
+		if errors.As(e, &greeting) {
+			return fail("CS2-04: no relay greeting")
+		}
+		return fail("CS2-09: remote session or lens unavailable")
+	}
+	// No 75-second deadline: the grid worker owns and closes this session.
+	s.Protocol = "cs2-relay"
+	s.RemoteSD = req.RemoteSD
+	s.RemoteSDStorage = relaySDStorageChannel(req)
+	s.RemoteSDLensProbe = req.RemoteSD && d.Model == "chuangmi.camera.072ae2" && s.RemoteSDStorage == 0
+	s.RemotePTZ = !req.RemoteSD && remotePtzModel(d.Model, channel)
+	s.RemoteTalk = !req.RemoteSD && remoteTalkModel(d.Model, channel, req.RemoteAudio)
+	if req.Connection == "auto" {
+		// A periodic LAN search checks the account's hardware address, not just
+		// a possibly identical private IP on some other network. No media or
+		// authentication session is opened by the probe.
+		if len(lan.NormalizeMAC(d.MAC)) == 12 {
+			mac := d.MAC
+			s.StartLANProbe(func() bool {
+				_, err := lan.Find(nil, mac, 2*time.Second)
+				return err == nil
+			}, 60*time.Second, 5*time.Second, 12*time.Second)
+		}
+	}
+	return s, okResponse(map[string]any{"protocol": "cs2-relay", "vendor": "cs2", "shared": dual, "remote_sd": req.RemoteSD, "storage_channel": s.RemoteSDStorage, "media_channel": channel})
+}
+
+// Single, manual, silent session. The caller cannot supply a host, UID or routing data.
+func relayTestOptions(r openRequest) (channel, quality string, ok bool) {
+	dual := r.Model == "chuangmi.camera.072ae2" || r.Model == "chuangmi.camera.075ae1"
+	if !dual && r.Model != "chuangmi.camera.021a04" && r.Model != "isa.camera.hlc8a" {
+		return
+	}
+	if r.NativeSD || r.RemoteSD || r.Audio || r.RemoteAudio {
+		return
+	}
+	channel = r.Channel
+	if channel == "" {
+		channel = "0"
+	}
+	if channel != "0" && !(dual && channel == "1") {
+		return
+	}
+	quality = r.Quality
+	if quality == "" {
+		quality = "sd"
+	}
+	if quality != "hd" && quality != "sd" {
+		return
+	}
+	return channel, quality, true
+}
+
+func openRelayTest(acc *cloud.Account, req openRequest) (*stream.Session, []byte) {
+	fail := func(code string) (*stream.Session, []byte) { return nil, errString("%s", code) }
+	channel, quality, ok := relayTestOptions(req)
+	if !ok {
+		return fail("CS2-00")
+	}
+	d, e := lookupCamera(acc, req.Did)
+	if e != nil || d.Model != req.Model {
+		return fail("CS2-00")
+	}
+	sess, e := acc.MissVendor(d.Did)
+	if e != nil || sess.Vendor != "cs2" || sess.DevicePublic == "" || sess.Sign == "" {
+		return fail("CS2-01")
+	}
+	s, e := stream.Open(stream.Config{Remote: true, PeerID: sess.UID, Init: sess.Init, Model: d.Model, Channel: channel,
+		Quality: quality, DevicePublic: sess.DevicePublic, ClientPrivate: sess.ClientPrivate,
+		ClientPublic: sess.ClientPublic, Sign: sess.Sign})
+	if e != nil {
+		var greeting *cs2.GreetingFailure
+		if errors.As(e, &greeting) {
+			result, _ := json.Marshal(map[string]any{"ok": false, "error": "CS2-04", "greeting": greeting.Stats})
+			return nil, result
+		}
+		var stage cs2.RelayError
+		if errors.As(e, &stage) {
+			return fail(string(stage))
+		}
+		return fail("CS2-09")
+	}
+	time.AfterFunc(75*time.Second, s.Close)
+	return s, okResponse(map[string]any{"protocol": "cs2-relay", "vendor": "cs2"})
 }
 
 // openStream resolves the cloud key material and brings up a media session.
@@ -428,6 +682,31 @@ func openStream(request []byte) (*stream.Session, []byte) {
 		return nil, errResponse(err)
 	}
 
+	if req.RemoteSD {
+		// Explicit relay-only request: no local fallback or shared grid handle.
+		return openRelayGrid(acc, req)
+	}
+	if req.RelayTest {
+		return openRelayTest(acc, req)
+	}
+	// Native SD remains strictly local, even when the tile is online.
+	if req.NativeSD {
+		req.Connection = ""
+	}
+	switch req.Connection {
+	case "", "local":
+	case "online":
+		return openRelayGrid(acc, req)
+	case "auto":
+		if _, _, ok := relayGridOptions(req); !ok {
+			return nil, permanentError("CS2-00: unsupported camera or remote mode")
+		}
+		if req.PreferRelay {
+			return openRelayGrid(acc, req)
+		}
+	default:
+		return nil, permanentError("bridge: invalid connection mode")
+	}
 	// Battery-powered doorbells sleep and must be woken over the cloud before
 	// they will answer a peer-to-peer handshake.
 	if strings.Contains(req.Model, ".cateye.") {
@@ -451,6 +730,7 @@ func openStream(request []byte) (*stream.Session, []byte) {
 	}
 
 	cfg := stream.Config{
+		NativeSD:      req.NativeSD,
 		Transport:     req.Transport,
 		Model:         req.Model,
 		Channel:       req.Channel,
@@ -462,7 +742,7 @@ func openStream(request []byte) (*stream.Session, []byte) {
 		Sign:          sess.Sign,
 	}
 
-	dual := isDualLensModel(req.Model)
+	dual := isDualLensModel(req.Model) && !req.NativeSD
 	open := func(host string) (*stream.Session, error) {
 		cfg.Host = host
 		if dual {
@@ -483,9 +763,18 @@ func openStream(request []byte) (*stream.Session, []byte) {
 		return locateOnLAN(dev)
 	})
 	if err != nil {
+		// The local address may now belong to an unrelated device on a new
+		// LAN, or a camera may negotiate but refuse StartMedia. Auto can try
+		// the independently authenticated Xiaomi relay for this same account.
+		if req.Connection == "auto" {
+			return openRelayGrid(acc, req)
+		}
 		return nil, errString("bridge: vendor %s: %s", sess.Vendor, err)
 	}
 
+	if req.Connection == "auto" {
+		s.SetReadTimeout(15 * time.Second)
+	}
 	return s, streamOpenResponse(s, sess.Vendor, host, dual)
 }
 
@@ -534,7 +823,11 @@ func streamOpenResponse(s *stream.Session, vendor, host string, shared bool) []b
 
 func isDualLensModel(model string) bool {
 	model = strings.ToLower(model)
-	return strings.Contains(model, ".hlmax") ||
+	// Provisional live support. Start with one stream and only request
+	// videoquality2 when the owner adds the second tile.
+	return model == "chuangmi.camera.072ae2" ||
+		model == "chuangmi.camera.075ae1" ||
+		strings.Contains(model, ".hlmax") ||
 		strings.Contains(model, "500dh") ||
 		strings.Contains(model, "cw500") ||
 		strings.Contains(model, "cw501d") ||
@@ -616,35 +909,123 @@ func (l *lensList) UnmarshalJSON(data []byte) error {
 // handleStreamCommand runs an in-band command against a live session.
 func handleStreamCommand(s *stream.Session, request []byte) []byte {
 	var req struct {
-		Method    string `json:"method"`
-		Direction string `json:"direction"`
-		Body      string `json:"body"`
-		Cmd       uint32 `json:"cmd"`
-		Channel   byte   `json:"channel"`
-		Encrypt   *bool  `json:"encrypt"`
-		Envelope  *bool  `json:"envelope"`
-		Start     int64  `json:"start"`
-		End       int64  `json:"end"`
-		Lenses    lensList `json:"lenses"`
+		Method    string                   `json:"method"`
+		Direction string                   `json:"direction"`
+		Voice     []byte                   `json:"voice"`
+		Body      string                   `json:"body"`
+		Cmd       uint32                   `json:"cmd"`
+		Channel   byte                     `json:"channel"`
+		Encrypt   *bool                    `json:"encrypt"`
+		Envelope  *bool                    `json:"envelope"`
+		Start     int64                    `json:"start"`
+		End       int64                    `json:"end"`
+		Lenses    lensList                 `json:"lenses"`
+		Entries   []recordings.NativeEntry `json:"entries"`
+		// Per-firmware playback options; see recordings.PlaybackOptions.
+		Offset           int64  `json:"offset"`
+		AutoSwitchToLive *bool  `json:"autoswitchtolive"`
+		ResumeLive       bool   `json:"resume_live"`
+		Speed            int    `json:"speed"`
+		Day              string `json:"day"`
+		Raw              bool   `json:"raw"`
 	}
 	if err := json.Unmarshal(request, &req); err != nil {
 		return errResponse(err)
 	}
 
+	if req.Method == "auto.lanReady" && !s.RemoteSD {
+		// Reports only a fresh positive identity match from the background probe.
+		enabled, checks, matches := s.LANProbeStats()
+		return okResponse(map[string]any{"ready": s.LANReady(), "enabled": enabled, "checks": checks, "matches": matches})
+	}
+	if s.Protocol == "cs2-relay" && !remoteGridCommandAllowed(s, req.Method) {
+		return errString("CS2: command unavailable for this remote session")
+	}
+	peerCommand := req.Method == "recordings.peer.list" || req.Method == "recordings.peer.file"
+	if peerCommand && (s.Protocol != "cs2-relay" || !s.RemoteSD || !s.RemoteSDLensProbe || s.RemoteSDStorage != 0 || req.Channel != 10) {
+		return errString("CS2 SD: peer command unavailable for this session or channel")
+	}
+	if s.RemoteSD && req.Method != "stats" {
+		if !peerCommand && uint32(req.Channel) != s.RemoteSDStorage {
+			return errString("CS2 SD: session storage channel mismatch")
+		}
+		// Save and playback can be requested on separate C++ threads.
+		// RDT has one reply feed; serialize the entire transaction.
+		s.RemoteSDMu.Lock()
+		defer s.RemoteSDMu.Unlock()
+	}
 	switch req.Method {
-	// What the camera holds on its SD card: every clip, oldest first. This is
+	case "recordings.lens2Info":
+		// Never allow this through any generic LAN session or unknown firmware.
+		// Return counts only, not timestamps, and never fetch a secondary file.
+		if !s.RemoteSD || !s.RemoteSDLensProbe || s.Protocol != "cs2-relay" {
+			return errString("CS2: lens 2 catalogue diagnostic unavailable")
+		}
+		primary, err := s.Recordings(0)
+		if err != nil {
+			return errResponse(err)
+		}
+		secondary, err := s.Recordings(10)
+		if err != nil {
+			return errResponse(err)
+		}
+		return okResponse(lens2IndexCounts(primary, secondary))
+		// What the camera holds on its SD card: every clip, oldest first. This is
 	// the only way to learn a clip's start, and a start is the only thing
 	// playback.start accepts.
 	//
 	// Slow by the standards of everything else here -- a full card's catalogue
 	// is around 170 kB reassembled from a couple of hundred pieces, and takes
 	// seconds -- so a caller on a UI thread will stall for as long as it takes.
-	case "recordings.list":
+	case "recordings.other":
+		clips, err := s.OtherRecordings(uint32(req.Channel))
+		if err != nil {
+			return errResponse(err)
+		}
+		return okResponse(map[string]any{"clips": clips})
+	case "recordings.list", "recordings.peer.list":
+		if peerCommand || (s.RemoteSD && s.RemoteSDStorage == 10) {
+			s.RemoteSDStarts = nil
+			primary, err := s.Recordings(0)
+			if err != nil {
+				return errString("CS2 SD lens 2: primary index read failed: %v", err)
+			}
+			if len(primary) == 0 {
+				return errString("CS2 SD lens 2: primary index unavailable for comparison")
+			}
+			secondary, err := s.Recordings(10)
+			if err != nil {
+				return errString("CS2 SD lens 2: secondary index read failed: %v", err)
+			}
+			clips, starts := distinctSecondaryClips(primary, secondary)
+			s.RemoteSDStarts = starts
+			if len(clips) == 0 {
+				return errString("CS2 SD lens 2: no distinct clip starts")
+			}
+			return okResponse(map[string]any{"clips": clips})
+		}
 		clips, err := s.Recordings(uint32(req.Channel))
 		if err != nil {
 			return errResponse(err)
 		}
 		return okResponse(map[string]any{"clips": clips})
+
+	// One day's event index: which kind of detection each event clip holds.
+	// day is the camera's local date as YYYYMMDD.
+	case "recordings.events":
+		events, pages, err := s.Events(req.Day)
+		if err != nil {
+			return errResponse(err)
+		}
+		out := map[string]any{"events": events}
+		if req.Raw {
+			raw := make([]string, len(pages))
+			for i, p := range pages {
+				raw[i] = hex.EncodeToString(p)
+			}
+			out["pages"] = raw
+		}
+		return okResponse(out)
 
 	// Histogram of one raw index. A CW500's second lens is not marked here:
 	// only the event bit appears above the duration, and channels 1 and 2
@@ -660,7 +1041,10 @@ func handleStreamCommand(s *stream.Session, request []byte) []byte {
 	// the camera will look up; a 7 MB recording must not come back through
 	// the JSON command buffer, so the file is written to a temp path the
 	// caller deletes when it is done.
-	case "recordings.file":
+	case "recordings.file", "recordings.peer.file":
+		if (peerCommand || (s.RemoteSD && s.RemoteSDStorage == 10)) && !s.RemoteSDStarts[req.Start] {
+			return errString("CS2 SD lens 2: select a distinct indexed clip")
+		}
 		data, err := s.FetchRecording(req.Start, uint32(req.Channel))
 		if err != nil {
 			return errResponse(err)
@@ -697,7 +1081,17 @@ func handleStreamCommand(s *stream.Session, request []byte) []byte {
 	// plainly covers, is answered "filenotfound" by a camera that holds the
 	// footage.
 	case "playback.start":
-		status, err := s.Play(req.Start, req.End, []int(req.Lenses))
+		opt := recordings.PlaybackOptions{Offset: req.Offset, Speed: req.Speed}
+		if req.AutoSwitchToLive != nil && !*req.AutoSwitchToLive {
+			opt.NoAutoSwitch = true
+		}
+		var status recordings.Status
+		var err error
+		if len(req.Entries) > 0 {
+			status, err = s.PlayNative(req.Entries, req.Speed)
+		} else {
+			status, err = s.Play(req.Start, req.End, []int(req.Lenses), opt)
+		}
 		if err != nil {
 			return errResponse(err)
 		}
@@ -709,13 +1103,27 @@ func handleStreamCommand(s *stream.Session, request []byte) []byte {
 			"lens":     status.Lens,
 		})
 
+	case "playback.pause":
+		if err := s.PausePlayback(); err != nil {
+			return errResponse(err)
+		}
+		return okResponse(nil)
+
 	case "playback.stop":
-		if err := s.StopPlayback(); err != nil {
+		if err := s.StopPlayback(req.ResumeLive); err != nil {
 			return errResponse(err)
 		}
 		return okResponse(nil)
 	// One step per call. The camera has no notion of a movement that continues
 	// until stopped, so there is no matching ptz.stop.
+	case "talk.start", "talk.stop", "talk.frame":
+		if err := s.Speaker(req.Method, req.Cmd, req.Voice); err != nil {
+			return errResponse(err)
+		}
+		if req.Method == "talk.stop" {
+			return okResponse(map[string]any{"speaker_reply": s.SpeakerReplySummary()})
+		}
+		return okResponse(nil)
 	case "ptz.step":
 		if err := s.Step(req.Direction); err != nil {
 			return errResponse(err)

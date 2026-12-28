@@ -1,4 +1,5 @@
 #include "ui/Views.h"
+#include "media/RecordingPolicy.h"
 
 #include <imgui.h>
 
@@ -12,6 +13,7 @@
 #include "app/App.h"
 #include "app/Theme.h"
 #include "cloud/Miot.h"
+#include "ui/Locale.h"
 
 namespace xv {
 namespace {
@@ -48,7 +50,7 @@ constexpr const char* kMuteLabel = "Mute";
 // moves one step per command, so the worker repeats it for as long as this stays
 // held down.
 bool holdButton(const char* label, ImVec2 size) {
-    ImGui::Button(label, size);
+    ImGui::Button(i18n::tr(label), size);
     return ImGui::IsItemActive();
 }
 
@@ -128,7 +130,7 @@ Controls readControls(const App& app, const CameraStream& stream) {
         } else if (controls.recording) {
             // Kept short because it has to fit beside the button. What it is
             // waiting for is a keyframe, which the tooltip says.
-            controls.recordingLabel = "starting";
+            controls.recordingLabel = i18n::tr("starting");
         }
     }
 
@@ -162,11 +164,11 @@ struct PadMetrics {
 };
 
 float buttonWidthFor(const char* label) {
-    return ImGui::CalcTextSize(label).x + ImGui::GetStyle().FramePadding.x * 2.0f;
+    return ImGui::CalcTextSize(i18n::tr(label)).x + ImGui::GetStyle().FramePadding.x * 2.0f;
 }
 
 float nightButtonWidthFor(const char* label) {
-    return ImGui::CalcTextSize(label).x + ImGui::GetStyle().FramePadding.x * 1.5f;
+    return ImGui::CalcTextSize(i18n::tr(label)).x + ImGui::GetStyle().FramePadding.x * 1.5f;
 }
 
 PadMetrics measurePad(const Controls& controls) {
@@ -189,7 +191,7 @@ PadMetrics measurePad(const Controls& controls) {
     m.listen = ImVec2(std::max(buttonWidthFor(kListenLabel), buttonWidthFor(kMuteLabel)), frame);
 
     // Wide enough for the widest row, so nothing has to be cut short.
-    float width = m.record.x + m.spacing.x + m.listen.x;
+    float width = m.record.x + 2*m.spacing.x + m.listen.x + buttonWidthFor("Mantener para hablar");
     if (!controls.recordingLabel.empty()) {
         const float dotAndGap = text * 0.52f + 6.0f;
         width = std::max(width, dotAndGap + ImGui::CalcTextSize("000:00 - 0000 MB").x);
@@ -259,7 +261,7 @@ bool litButton(const char* label, bool lit, ImVec2 size, ImVec4 tint) {
         ImGui::PushStyleColor(ImGuiCol_ButtonActive, tint);
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.06f, 0.06f, 0.08f, 1.0f));
     }
-    const bool pressed = ImGui::Button(label, size);
+    const bool pressed = ImGui::Button(i18n::tr(label), size);
     if (lit) {
         ImGui::PopStyleColor(4);
     }
@@ -269,7 +271,7 @@ bool litButton(const char* label, bool lit, ImVec2 size, ImVec4 tint) {
 void drawQuickControls(App& app, CameraStream& stream, const PadMetrics& pad,
                        const Controls& controls) {
     if (controls.unavailable) {
-        ImGui::TextColored(theme::kFailed, "Controls unavailable");
+        ImGui::TextColored(theme::kFailed, i18n::tr("Controls unavailable"));
         ImGui::SetItemTooltip("%s", stream.miotError.c_str());
         return;
     }
@@ -285,7 +287,7 @@ void drawQuickControls(App& app, CameraStream& stream, const PadMetrics& pad,
         if (litButton(kAlarmLabel, controls.alarm.on(), toggleSize, theme::kFailed)) {
             app.writeSetting(stream, *controls.alarm.property, Json(!controls.alarm.on()));
         }
-        ImGui::SetItemTooltip("The camera's audible alarm");
+        ImGui::SetItemTooltip(i18n::tr("The camera's audible alarm"));
     }
 
     if (controls.light.shown) {
@@ -295,11 +297,11 @@ void drawQuickControls(App& app, CameraStream& stream, const PadMetrics& pad,
         if (litButton(kLightLabel, controls.light.on(), toggleSize, theme::kAccent)) {
             app.writeSetting(stream, *controls.light.property, Json(!controls.light.on()));
         }
-        ImGui::SetItemTooltip("The camera's fill light");
+        ImGui::SetItemTooltip(i18n::tr("The camera's fill light"));
     }
 
     if (controls.night.shown) {
-        ImGui::TextColored(theme::kMuted, "Night vision");
+        ImGui::TextColored(theme::kMuted, i18n::tr("Night vision"));
 
         const auto& options = controls.night.property->options;
         for (size_t i = 0; i < options.size(); ++i) {
@@ -330,14 +332,14 @@ void drawListenControl(App& app, CameraStream& stream, const PadMetrics& pad,
     ImGui::EndDisabled();
 
     if (silent) {
-        ImGui::SetItemTooltip("This camera is not sending any audio");
+        ImGui::SetItemTooltip(i18n::tr("This camera is not sending any audio"));
     } else if (!controls.audioError.empty()) {
-        ImGui::SetItemTooltip("No sound: %s", controls.audioError.c_str());
+        ImGui::SetItemTooltip(i18n::tr("No sound: %s"), controls.audioError.c_str());
     } else if (controls.listening) {
-        ImGui::SetItemTooltip("Listening to %s. Use the Windows volume mixer to set the level.",
+        ImGui::SetItemTooltip(i18n::tr("Listening to %s. Use the Windows volume mixer to set the level."),
                               controls.audioFormat.c_str());
     } else {
-        ImGui::SetItemTooltip("Hear this camera (%s). Only one camera plays at a time.",
+        ImGui::SetItemTooltip(i18n::tr("Hear this camera (%s). Only one camera plays at a time."),
                               controls.audioFormat.c_str());
     }
 }
@@ -353,16 +355,42 @@ void drawRecordControl(App& app, CameraStream& stream, const PadMetrics& pad,
     }
 
     if (!controls.recordingError.empty()) {
-        ImGui::SetItemTooltip("Recording stopped: %s", controls.recordingError.c_str());
+        ImGui::SetItemTooltip(i18n::tr("Recording stopped: %s"), controls.recordingError.c_str());
     } else if (controls.recordingLive) {
-        ImGui::SetItemTooltip("Writing %s", controls.recordingFile.c_str());
+        ImGui::SetItemTooltip(i18n::tr("Writing %s"), controls.recordingFile.c_str());
     } else if (controls.recording) {
-        ImGui::SetItemTooltip("Waiting for a keyframe, which is where the file has to start");
+        ImGui::SetItemTooltip(i18n::tr("Waiting for a keyframe, which is where the file has to start"));
     } else {
-        ImGui::SetItemTooltip("Save this stream to a Matroska file, exactly as the camera "
-                              "sends it, with its audio");
+        ImGui::SetItemTooltip(i18n::tr("Save this stream to a Matroska file, exactly as the camera "
+                              "sends it, with its audio"));
     }
 
+    if (stream.worker) {
+        ImGui::SameLine();
+        const int state=stream.worker->talkState();
+        const bool es=i18n::spanish;
+        const char* label=state==2 ? (es?"Enviando voz":"Sending voice") :
+            state==1 ? (es?"Conectando...":"Starting...") :
+            state<0 ? (es?"Error de voz":"Voice error") :
+            (es?"Mantén para hablar":"Hold to talk");
+        ImGui::BeginDisabled(controls.listening || controls.audioFormat.empty());
+        if (state==2) ImGui::PushStyleColor(ImGuiCol_ButtonActive,ImVec4(.85f,.12f,.1f,1));
+        ImGui::Button(std::format("{}###talk",label).c_str(),ImVec2(buttonWidthFor("Mantener para hablar"),pad.listen.y));
+        if (state==2) ImGui::PopStyleColor();
+        const bool held=ImGui::IsItemActive() && ImGui::IsItemHovered() && ImGui::IsMouseDown(0)
+            && !controls.listening && !controls.audioFormat.empty();
+        stream.worker->talkButton(held && ImGui::IsItemClicked(0),held);
+        ImGui::EndDisabled();
+        if(ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+            const char* hint=controls.listening ? (es?"Silencia la escucha primero":"Mute listening first") :
+                controls.audioFormat.empty() ? (es?"Sin formato de audio":"No audio format") :
+                state==-1 ? (es?"Comprueba el micrófono y sus permisos":"Check microphone permissions and device") :
+                state==-2 ? (es?"Formato incompatible":"Unsupported audio format") :
+                state==-3 ? (es?"Fallo de conexión con la cámara":"Camera connection failed") :
+                (es?"Experimental. Mantén pulsado para enviar voz. Máximo 30 s.":"Experimental. Hold to send voice for up to 30 s.");
+            ImGui::SetTooltip("%s",hint);
+        }
+    }
     ImGui::SameLine(rowStart + rowWidth - pad.listen.x);
     drawListenControl(app, stream, pad, controls);
 
@@ -373,7 +401,7 @@ void drawRecordControl(App& app, CameraStream& stream, const PadMetrics& pad,
     ImGui::AlignTextToFramePadding();
 
     if (!controls.recordingLive) {
-        ImGui::TextColored(theme::kPending, "%s", controls.recordingLabel.c_str());
+        ImGui::TextColored(theme::kPending, "%s", i18n::tr(controls.recordingLabel.c_str()));
         return;
     }
 
@@ -392,6 +420,115 @@ void drawRecordControl(App& app, CameraStream& stream, const PadMetrics& pad,
 } // namespace
 
 void drawPtzOverlay(App& app, CameraStream& stream, float x, float y, float width, float height) {
+    // Remote controls are in their own child window so the tile's
+    // full-picture focus button cannot consume a click on the pad.
+    if (stream.worker && stream.worker->status().protocol == "cs2-relay") {
+        const auto status = stream.worker->status();
+        const bool motor = supportsRemotePtz(stream.config);
+        const bool audio = stream.config.remoteAudio;
+        const bool talk = supportsRemoteTalk(stream.config);
+        const bool rec=app.recording(stream);
+        const bool live = status.state == StreamState::Streaming;
+        const bool listening = app.listening(stream);
+        const bool ready = live && !status.audio.empty();
+        const float h = ImGui::GetFrameHeight();
+        const float pad = 8.0f;
+        const float gap = 4.0f;
+        const float step = std::max(h, ImGui::CalcTextSize(">").x + 16.f);
+        const float listenWidth = std::max(buttonWidthFor(kListenLabel), buttonWidthFor(kMuteLabel)) + 8.0f;
+        const float caption = motor ? ImGui::CalcTextSize("PTZ (exp.)").x : 0.0f;
+        const float talkWidth = ImGui::CalcTextSize(i18n::spanish ?
+            "Mantener para hablar" : "Hold to talk (exp.)").x + 24.f;
+        const float controlsWidth = (motor ? std::max(4*step+3*gap, caption) : 0.f) +
+            (audio ? listenWidth + (motor ? gap : 0.f) : 0.f);
+        const bool firstRow=motor || audio;
+        const float recordWidth=std::max(buttonWidthFor("Stop recording"),buttonWidthFor("Detener grabacion"))+8.f;
+        const float cw=2*pad+std::max({controlsWidth,talk?talkWidth:0.f,recordWidth});
+        const float ch=h+2*pad+(firstRow?h+gap:0.f)+(motor?ImGui::GetTextLineHeight()+gap:0.f)
+            +(talk?h+gap:0.f);
+        if (width < cw + 28.0f || height < ch + 28.0f) return;
+        ImGui::PushID(&stream);
+        ImGui::SetCursorScreenPos(ImVec2(x + 14.0f, y + height - ch - 14.0f));
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(.05f,.05f,.07f,.80f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(pad,pad));
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(gap,gap));
+        if (ImGui::BeginChild("##cs2controls", ImVec2(cw, ch),
+                ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding,
+                ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+            if (motor) {
+                ImGui::TextDisabled("PTZ (exp.)");
+                ImGui::BeginDisabled(!live);
+                constexpr const char* labels[] = {"<", "^", "v", ">"};
+                constexpr const char* dirs[] = {"left", "up", "down", "right"};
+                for (int i=0; i<4; ++i) {
+                    if (i) ImGui::SameLine();
+                    if (ImGui::Button(labels[i], ImVec2(step,h)))
+                        stream.worker->requestRemotePtzStep(dirs[i]);
+                    ImGui::SetItemTooltip("%s", i18n::spanish ?
+                        "Un paso remoto; confirma el movimiento en el video." :
+                        "One remote step; confirm movement in the video.");
+                }
+                ImGui::EndDisabled();
+                if (audio) ImGui::SameLine();
+            }
+            if (audio) {
+                ImGui::BeginDisabled(!listening && (!ready || stream.worker->talkState() > 0));
+                if (litButton(listening ? kMuteLabel : kListenLabel, listening,
+                        ImVec2(listenWidth,h), theme::kAccent)) app.toggleListening(stream);
+                ImGui::EndDisabled();
+                ImGui::SetItemTooltip("%s", ready ? status.audio.c_str() :
+                    (i18n::spanish ? "Esperando audio CS2" : "Waiting for CS2 audio"));
+            }
+            const bool canRecord=xv::recording::canStartRemoteRecording(live,audio,!status.audio.empty());
+            ImGui::BeginDisabled(!rec && !canRecord);
+            const char* recordLabel=rec?(i18n::spanish?"Detener grabacion":"Stop recording"):
+                (i18n::spanish?"Grabar":"Record");
+            if(litButton(recordLabel,rec,ImVec2(-1.f,h),theme::kFailed)) app.toggleRecording(stream);
+            ImGui::EndDisabled();
+            if(ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                if(!status.recordingError.empty()) ImGui::SetTooltip("%s",status.recordingError.c_str());
+                else if(status.recording) ImGui::SetTooltip("%s",status.recordingPath.c_str());
+                else if(rec) ImGui::SetTooltip("%s",i18n::spanish?"Esperando fotograma clave":"Waiting for a keyframe");
+                else if(!live) ImGui::SetTooltip("%s",i18n::spanish?"Sin video en directo":"No live video");
+                else if(audio && !ready) ImGui::SetTooltip("%s",i18n::spanish?"Esperando formato de audio remoto":"Waiting for remote audio format");
+                else ImGui::SetTooltip("%s",audio?(i18n::spanish?"MKV con video CS2 y audio de la camara":"MKV with CS2 video and camera audio"):
+                    (i18n::spanish?"MKV solo video; audio remoto desactivado":"Video-only MKV; online audio is off"));
+            }
+            if (talk) {
+                const int state = stream.worker->talkState();
+                const bool es = i18n::spanish;
+                const char* label = state == 2 ? (es ? "Enviando voz..." : "Sending voice...") :
+                    state == 1 ? (es ? "Conectando..." : "Starting...") :
+                    state < 0 ? (es ? "Error de voz" : "Voice error") :
+                    (es ? "Mantener para hablar" : "Hold to talk (exp.)");
+                ImGui::BeginDisabled(!ready || listening);
+                if (state == 2) ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(.85f,.12f,.1f,1));
+                ImGui::Button(std::format("{}###remotetalk", label).c_str(), ImVec2(-1.f,h));
+                if (state == 2) ImGui::PopStyleColor();
+                const bool held = ready && !listening && ImGui::IsItemActive() &&
+                                  ImGui::IsItemHovered() && ImGui::IsMouseDown(0);
+                const bool pressed = held && ImGui::IsItemClicked(0);
+                if (pressed) app.muteAll();
+                stream.worker->talkButton(pressed, held);
+                ImGui::EndDisabled();
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
+                    const char* hint = listening ? (es ? "Silencia la escucha primero" : "Mute listening first") :
+                        state == -1 ? (es ? "Comprueba el microfono y permisos" : "Check microphone and permissions") :
+                        state == -2 ? (es ? "Formato incompatible" : "Unsupported audio format") :
+                        state == -3 ? (es ? "Fallo de la conexion de voz" : "Voice connection failed") :
+                        (es ? "Envia voz solo mientras mantengas pulsado. Maximo 30 s." :
+                              "Sends voice only while held. Maximum 30 s.");
+                    ImGui::SetTooltip("%s", hint);
+                }
+            }
+        }
+        ImGui::EndChild();
+        ImGui::PopStyleVar(2);
+        ImGui::PopStyleColor();
+        ImGui::PopID();
+        return;
+    }
+
     // The pad shows live camera state, so looking at it is what triggers the
     // first read. Same on-demand rule the settings panel follows, for the same
     // reason: every refresh is a round trip to Xiaomi's cloud.
@@ -409,6 +546,59 @@ void drawPtzOverlay(App& app, CameraStream& stream, float x, float y, float widt
     }
 
     ImGui::PushID(&stream);
+
+    // The pad gives way to the picture when nobody is using it: after a few
+    // idle seconds it shrinks to one small button in the same corner, and any
+    // movement over the picture brings it back. A held arrow keeps it open,
+    // since the camera is turning on its behalf.
+    struct PadIdle {
+        const void* stream = nullptr;
+        double lastActive = 0.0;
+    };
+    static PadIdle idle;
+    constexpr double kIdleSeconds = 4.0;
+
+    const double now = ImGui::GetTime();
+    if (idle.stream != &stream) {
+        idle.stream = &stream;
+        idle.lastActive = now;
+    }
+    {
+        const ImGuiIO& io = ImGui::GetIO();
+        const bool overPicture =
+            ImGui::IsMouseHoveringRect(ImVec2(x, y), ImVec2(x + width, y + height), false);
+        const bool pointerActive =
+            overPicture && (io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f ||
+                            ImGui::IsAnyMouseDown() || io.MouseWheel != 0.0f);
+        const bool arrowKeys =
+            ImGui::IsKeyDown(ImGuiKey_LeftArrow) || ImGui::IsKeyDown(ImGuiKey_RightArrow) ||
+            ImGui::IsKeyDown(ImGuiKey_UpArrow) || ImGui::IsKeyDown(ImGuiKey_DownArrow);
+        const bool turning = held().stream == &stream && !held().direction.empty();
+        if (pointerActive || arrowKeys || turning) {
+            idle.lastActive = now;
+        }
+    }
+
+    if (now - idle.lastActive > kIdleSeconds) {
+        // Inside the PushID above, so leaving early has to pop it too.
+        const char* label = controls.recording ? i18n::tr("Recording now") : i18n::tr("Show controls");
+        const ImVec2 size(ImGui::CalcTextSize(label).x + 24.0f, ImGui::GetFrameHeight());
+        ImGui::SetCursorScreenPos(ImVec2(x + 14.0f, y + height - size.y - 14.0f));
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.05f, 0.05f, 0.07f, 0.55f));
+        if (controls.recording) {
+            ImGui::PushStyleColor(ImGuiCol_Text, theme::kFailed);
+        }
+        if (ImGui::Button(label, size)) {
+            idle.lastActive = now;
+        }
+        if (controls.recording) {
+            ImGui::PopStyleColor();
+        }
+        ImGui::PopStyleColor();
+        ImGui::SetItemTooltip("%s", i18n::tr("Move the mouse over the picture to show the controls."));
+        ImGui::PopID();
+        return;
+    }
 
     const ImVec2 origin(x + 14.0f, y + height - pad.size.y - 14.0f);
     ImGui::SetCursorScreenPos(origin);

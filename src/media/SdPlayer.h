@@ -6,6 +6,7 @@
 #include <deque>
 #include <filesystem>
 #include <mutex>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -27,14 +28,35 @@ namespace xv {
 // the one before them ended rather than on the minute, so a start cannot be
 // computed from a wall clock -- only read from the camera's catalogue -- and
 // asking to play any other instant is refused.
+// What a camera detected in a clip, as its event index numbers it. Mi Home's
+// camera plugin uses the same values. kSdKindNone means no detection is known;
+// kSdKindPlain is one whose kind the camera did not say.
+inline constexpr int32_t kSdKindNone = -2;
+inline constexpr int32_t kSdKindPlain = -1;
+inline constexpr int32_t kSdKindMotion = 0;     // picture changed
+inline constexpr int32_t kSdKindPerson = 1;     // a person moved
+inline constexpr int32_t kSdKindCat = 2;
+inline constexpr int32_t kSdKindDog = 3;
+inline constexpr int32_t kSdKindFace = 4;
+inline constexpr int32_t kSdKindKnownFace = 5;
+inline constexpr int32_t kSdKindBabyCry = 7;
+inline constexpr int32_t kSdKindCalling = 8;
+inline constexpr int32_t kSdKindAbnormalSound = 9;
+inline constexpr int32_t kSdKindLoudSound = 13;
+
 struct SdClip {
     int64_t start = 0; // Unix seconds
     int32_t duration = 0;
     // True when the camera marked this minute as containing a detection. The
     // mark is packed into the index's length word, not a longer file.
     bool event = false;
+    // The most telling detection inside the clip, from the event index, on
+    // the cameras that keep one; kSdKindNone otherwise.
+    int32_t kind = kSdKindNone;
 
     [[nodiscard]] int64_t end() const { return start + duration; }
+    // Whether anything was detected in it, by either index.
+    [[nodiscard]] bool hasEvent() const { return event || kind != kSdKindNone; }
 };
 
 enum class SdState {
@@ -43,6 +65,7 @@ enum class SdState {
     Loading, // connected, fetching the catalogue
     Ready,   // catalogue in hand, showing the live picture
     Playing,
+    Paused,  // a recording held on its last picture
     Failed,
 };
 
@@ -93,7 +116,11 @@ public:
         // been asked for; saveDone catches up as each file lands.
         size_t saveTotal = 0;
         size_t saveDone = 0;
+        size_t saveFailed = 0;
+        bool saving = false;
         std::string saveMessage;
+        bool lensProbeBusy = false;
+        std::string lensProbeMessage;
     };
 
     SdPlayer() = default;
@@ -116,6 +143,12 @@ public:
     [[nodiscard]] std::vector<SdClip> clips() const;
     [[nodiscard]] size_t clipCount() const;
 
+    // Counts updates to the clips' event kinds, which arrive a day at a time
+    // after the catalogue. The clips themselves, and their order, stay put.
+    [[nodiscard]] uint64_t eventsVersion() const {
+        return eventsVersion_.load(std::memory_order_acquire);
+    }
+
     // Counts catalogues, so a view can tell whether the one it arranged into
     // days and hours is still the one in hand. A count of clips would not do:
     // two cameras can hold the same number of them.
@@ -124,9 +157,61 @@ public:
     }
 
     // Plays from the clip covering this instant, and on through the clips that
-    // follow it. Nothing happens if no clip covers it.
+    // follow it. Nothing happens if no clip covers it. On a camera that
+    // seeksInClip() the picture starts at the keyframe before the instant;
+    // elsewhere it starts at the clip's beginning.
     void play(int64_t instant);
     void stop();
+
+    // Whether play() lands on the second asked for rather than on the start of
+    // the clip covering it, which is what makes relative seeking worth offering.
+    [[nodiscard]] bool seeksInClip() const {
+        return usesFilePlayback() || playbackOptions().seeksInClip;
+    }
+
+    // Plays from this many seconds after (or before, when negative) the moment
+    // on screen. Returns the instant asked for, or zero if nothing is playing.
+    int64_t seekBy(int64_t seconds);
+
+    // Holds the recording on its last picture, and carries on from that moment.
+    // Only on a camera that seeksInClip(): the camera has no resume, so going
+    // on is a new request from the paused second.
+    void pause();
+    void resume();
+    void togglePause();
+    inline static std::atomic<bool> nativeChoice{false};
+    bool nativeDual() const { return !remoteSD() && canPair() && nativeChoice.load(); }
+    SdPlaybackQuirks playbackOptions() const {
+        auto q=sdPlaybackQuirks(camera_.model);
+        if(remoteSD()){q.eventKinds=false;q.fastSpeeds=false;q.seeksInClip=true;}
+        if(nativeDual()){q.autoSwitchToLive=false;q.seeksInClip=true;q.fastSpeeds=true;q.resumeLiveOnStop=true;}
+        return q;
+    }
+    bool remoteSD() const { return camera_.connection == "online"; }
+    bool remoteSecondarySD() const { return remoteSD() && camera_.model == "chuangmi.camera.072ae2" && camera_.channel == "1"; }
+    bool continuous() const { return continuous_.load(); }
+    void setContinuous(bool enabled) { continuous_.store(enabled); }
+    int peerOffsetMs() const { return peerOffsetMs_.load(); }
+    void setPeerOffsetMs(int offset);
+    bool canSaveBoth();
+    void saveBothCurrent(std::filesystem::path directory);
+    bool canProbeLens2() const {
+        return remoteSD() && camera_.model == "chuangmi.camera.072ae2" &&
+            (camera_.channel.empty() || camera_.channel == "0");
+    }
+    void probeLens2();
+    bool canPair() const { return remoteSD() ? canProbeLens2() : experimentalDualSd(camera_.model); }
+    bool paired() const { return canPair() && dualEnabled_.load(); }
+    void setPaired(bool enable);
+    VideoFrameTexture& otherTexture() { return otherTexture_; }
+
+    bool otherLoading() const { return otherLoading_.load(); }
+    bool otherFailed() const { return otherFailed_.load(); }
+
+    // The playback rate: 1, or 4 and 16 on a camera whose quirks offer them.
+    // Changing it while playing asks again from the moment on screen.
+    void setSpeed(int speed);
+    [[nodiscard]] int speed() const { return speed_.load(std::memory_order_acquire); }
 
     // Plays the clip before or after the one now on screen (or the one last
     // asked for). Returns the start that was asked for, or zero if there is
@@ -148,22 +233,51 @@ public:
         return speaker_.load(std::memory_order_acquire) != nullptr;
     }
 
-private:
+private: friend int testDualSync();
+    struct OtherFile {
+        SdClip clip;
+        std::filesystem::path path;
+        ~OtherFile() { std::error_code ec; if (!path.empty()) std::filesystem::remove(path,ec); }
+    };
+    struct PeerBatch {
+        std::mutex mutex;
+        std::vector<std::shared_ptr<OtherFile>> files;
+        std::atomic<bool> loading{true}, failed{false};
+    };
     struct FileJob {
         std::filesystem::path path;
         SdClip clip;
         size_t index = 0;
+        int64_t seekMs = 0;
+        std::shared_ptr<PeerBatch> batch = std::make_shared<PeerBatch>();
+        int32_t peerOffsetMs = 0;
+        std::shared_ptr<OtherFile> primaryFile;
     };
 
     void run(D3D11Context* gpu);
     void commandLoop();
     void fileLoop();
+    struct SaveJob {
+        SdClip clip;
+        uint32_t channel = 0;
+        std::shared_ptr<OtherFile> cached;
+        std::string label;
+    };
     void saveLoop();
-    void saveOne(const SdClip& clip, const std::filesystem::path& directory);
+    bool saveOne(const SaveJob& job, const std::filesystem::path& directory);
+    void queueSaves(std::vector<SaveJob> jobs, std::filesystem::path directory);
+    std::vector<SaveJob> currentPairJobs();
+    void runLensProbe();
 
-    bool openSession();
+    bool openSession(bool retryGreeting = false);
     void closeSession();
+    // Opens a new session after one has died and carries on where the picture
+    // was. False when the camera cannot be reached again.
+    bool reconnect();
+    [[nodiscard]] std::string sessionEndReason();
     void loadCatalogue();
+    void loadEventDay(const std::string& day);
+    void requestPlay(int64_t instant, bool keepPicture);
 
     void onFrame(const uint8_t* data, const XmbFrame& meta, VideoDecoder& decoder,
                  D3D11Context& gpu);
@@ -185,7 +299,17 @@ private:
     [[nodiscard]] bool commandInterrupted();
     bool fetchRecordingFile(const SdClip& clip, uint32_t channel, std::filesystem::path& path,
                            std::string& error);
-    bool enqueueClip(size_t index, bool reportError);
+    bool enqueueClip(size_t index, bool reportError, FileJob& job, int64_t instant = 0);
+    void pairFiles(FileJob& job);
+    std::vector<SdClip> otherIndex_;
+    uint32_t otherChannel_ = 0;
+    bool indexTried_ = false;
+    std::atomic<bool> otherLoading_{false};
+    std::shared_ptr<OtherFile> cachedOther_;
+    std::atomic<bool> dualEnabled_{true}, filePaused_{false}, otherFailed_{false};
+    VideoFrameTexture otherTexture_;
+    AVFrame* pendingOther_ = nullptr;
+    bool clearOther_ = true;
     void runFilePlayback(int64_t instant);
     void abortFilePlayback();
     void clearFileQueue();
@@ -203,6 +327,7 @@ private:
     std::thread saveThread_;
     std::atomic<bool> running_{false};
     std::atomic<bool> stopping_{false};
+    std::atomic<uint32_t> storageChannel_{0};
 
     mutable std::mutex statusMutex_;
     Status status_;
@@ -224,6 +349,11 @@ private:
     bool catalogueWanted_ = true;
     // Zero means nothing pending, negative means stop.
     int64_t playWanted_ = 0;
+    bool pauseWanted_ = false;
+    bool lensProbeWanted_ = false;
+    // Local days, YYYYMMDD, whose event index is still to be read, newest
+    // first. Read one at a time between commands so playback is not held up.
+    std::deque<std::string> eventDays_;
 
     // Downloaded clips, played on fileThread_ so the reader can stay blocked
     // in the live socket. Kept for the path that would fetch a second CW500
@@ -232,7 +362,12 @@ private:
     std::mutex fileMutex_;
     std::condition_variable fileSignal_;
     std::deque<FileJob> fileQueue_;
+    std::shared_ptr<OtherFile> activePairFile_; // protected by fileMutex_
+    std::shared_ptr<PeerBatch> activePairBatch_;
+    std::atomic<int> peerOffsetMs_{0};
     std::atomic<bool> filePlaying_{false};
+    std::atomic<bool> continuous_{true};
+    std::atomic<bool> saveBusy_{false};
     std::atomic<bool> fileAbort_{false};
     std::atomic<bool> fileBusy_{false};
     std::atomic<bool> dropPicture_{false};
@@ -247,15 +382,23 @@ private:
     // that first restart means "playback began" rather than "a clip ended".
     std::atomic<bool> awaitingFirstFrame_{false};
     std::atomic<int64_t> playingFrom_{0};
+    // When the camera accepted the pending request, in steady-clock
+    // milliseconds, or zero. Starting inside a clip can put the first recorded
+    // timestamp right next to the one before it, so a request that has been
+    // answered for a while ends the wait at the next keyframe even without a
+    // jump to mark the switch.
+    std::atomic<int64_t> playAnsweredMs_{0};
 
     std::atomic<uint64_t> catalogueVersion_{0};
+    std::atomic<uint64_t> eventsVersion_{0};
+    std::atomic<int> speed_{1};
 
     std::atomic<AudioPlayer*> speaker_{nullptr};
     AudioDecoder audioDecoder_;
 
     std::mutex saveMutex_;
     std::condition_variable saveSignal_;
-    std::deque<SdClip> saveQueue_;
+    std::deque<SaveJob> saveQueue_;
     std::filesystem::path saveDirectory_;
 };
 

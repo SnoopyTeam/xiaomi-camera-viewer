@@ -1,3 +1,4 @@
+#include "render/TileFootprint.h"
 #include "render/VideoFrameTexture.h"
 
 #include "app/Log.h"
@@ -52,14 +53,17 @@ void VideoFrameTexture::reset() {
     width_ = 0;
     height_ = 0;
     inputFormat_ = DXGI_FORMAT_UNKNOWN;
+    requestedLevels_ = 0;
+    colorConfigured_ = false;
+    video1_.Reset();
 }
 
 bool VideoFrameTexture::ensurePipeline(D3D11Context& gpu, uint32_t width, uint32_t height,
                                        DXGI_FORMAT inputFormat, uint32_t surfaceWidth,
                                        uint32_t surfaceHeight) {
-    if (processor_ && width == width_ && height == height_ && inputFormat == inputFormat_) {
-        return true;
-    }
+    const auto levels=TileFootprint::levels(width,height);
+    if (processor_ && width == width_ && height == height_ && inputFormat == inputFormat_ &&
+        levels == requestedLevels_) return true;
 
     reset();
 
@@ -85,13 +89,13 @@ bool VideoFrameTexture::ensurePipeline(D3D11Context& gpu, uint32_t width, uint32
     D3D11_TEXTURE2D_DESC texture{};
     texture.Width = width;
     texture.Height = height;
-    texture.MipLevels = 0; // full chain for anti-aliased minification
+    texture.MipLevels = levels;
     texture.ArraySize = 1;
     texture.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     texture.SampleDesc.Count = 1;
     texture.Usage = D3D11_USAGE_DEFAULT;
     texture.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-    texture.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+    texture.MiscFlags = levels==1 ? 0 : D3D11_RESOURCE_MISC_GENERATE_MIPS;
 
     if (FAILED(gpu.device()->CreateTexture2D(&texture, nullptr, outputTexture_.GetAddressOf()))) {
         XV_ERROR("could not allocate a {}x{} RGBA target", width, height);
@@ -119,6 +123,13 @@ bool VideoFrameTexture::ensurePipeline(D3D11Context& gpu, uint32_t width, uint32
     width_ = width;
     height_ = height;
     inputFormat_ = inputFormat;
+    requestedLevels_ = levels;
+    auto* video = gpu.videoContext();
+    video->QueryInterface(IID_PPV_ARGS(&video1_));
+    const RECT rect{0,0,static_cast<LONG>(width),static_cast<LONG>(height)};
+    // These are per-processor settings and remain valid until the pipeline changes.
+    video->VideoProcessorSetStreamSourceRect(processor_.Get(),0,TRUE,&rect);
+    video->VideoProcessorSetStreamDestRect(processor_.Get(),0,TRUE,&rect);
 
     XV_INFO("video output pipeline ready at {}x{} from a {}x{} decoder surface", width, height,
             surfaceWidth, surfaceHeight);
@@ -160,14 +171,14 @@ bool VideoFrameTexture::update(D3D11Context& gpu, const AVFrame* frame) {
 
     ID3D11VideoContext* video = gpu.videoContext();
 
-    // Colour space has to be set per blit: input views are transient, and the
-    // driver defaults are not reliably BT.709.
-    ComPtr<ID3D11VideoContext1> video1;
-    if (SUCCEEDED(video->QueryInterface(IID_PPV_ARGS(&video1)))) {
-        video1->VideoProcessorSetStreamColorSpace1(processor_.Get(), 0, inputColorSpace(frame));
-        video1->VideoProcessorSetOutputColorSpace1(processor_.Get(),
+    // The processor retains these settings independently of input views.
+    const auto color=inputColorSpace(frame);
+    if (!colorConfigured_ || color != lastColor_) {
+      if (video1_) {
+        video1_->VideoProcessorSetStreamColorSpace1(processor_.Get(),0,color);
+        video1_->VideoProcessorSetOutputColorSpace1(processor_.Get(),
                                                    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
-    } else {
+      } else {
         D3D11_VIDEO_PROCESSOR_COLOR_SPACE legacy{};
         legacy.Usage = 0;          // playback
         legacy.RGB_Range = 0;      // full range RGB out
@@ -177,17 +188,10 @@ bool VideoFrameTexture::update(D3D11Context& gpu, const AVFrame* frame) {
                                    : D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
         video->VideoProcessorSetStreamColorSpace(processor_.Get(), 0, &legacy);
         video->VideoProcessorSetOutputColorSpace(processor_.Get(), &legacy);
+      }
+      lastColor_=color;
+      colorConfigured_=true;
     }
-
-    // The decoder allocates its surfaces padded up to the codec's alignment: a
-    // 1440-line stream arrives on a 1536-line surface. Left to itself the
-    // processor scales the whole surface into the output, which squeezes the
-    // picture and leaves the padding as a black band along the bottom. The
-    // source rectangle is the crop the stream already asked for.
-    const RECT sourceRect{0, 0, frame->width, frame->height};
-    const RECT destRect{0, 0, static_cast<LONG>(width_), static_cast<LONG>(height_)};
-    video->VideoProcessorSetStreamSourceRect(processor_.Get(), 0, TRUE, &sourceRect);
-    video->VideoProcessorSetStreamDestRect(processor_.Get(), 0, TRUE, &destRect);
 
     D3D11_VIDEO_PROCESSOR_STREAM stream{};
     stream.Enable = TRUE;
@@ -203,7 +207,7 @@ bool VideoFrameTexture::update(D3D11Context& gpu, const AVFrame* frame) {
 
     // Build progressively filtered copies after colour conversion. The render
     // sampler chooses and blends the levels matching the tile's screen size.
-    gpu.context()->GenerateMips(outputView_.Get());
+    if (requestedLevels_ != 1) gpu.context()->GenerateMips(outputView_.Get());
 
     return true;
 }

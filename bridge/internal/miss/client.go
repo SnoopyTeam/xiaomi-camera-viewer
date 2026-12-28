@@ -13,7 +13,9 @@ package miss
 
 import (
 	"bytes"
+	crand "crypto/rand"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"net"
 	"time"
@@ -35,8 +37,9 @@ const (
 // The playback pair is exported because the stream package sends the request
 // and waits for that particular answer, which it cannot do without naming it.
 const (
-	CmdPlaybackReq = 0x10D
-	CmdPlaybackRes = 0x10E
+	CmdPlaybackReq     = 0x10D
+	CmdPlaybackRes     = 0x10E
+	CmdSpeakerStartRes = 0x107
 )
 
 // Command ids.
@@ -48,7 +51,7 @@ const (
 	cmdAudioStart        = 0x104
 	cmdAudioStop         = 0x105
 	cmdSpeakerStartReq   = 0x106
-	cmdSpeakerStartRes   = 0x107
+	cmdSpeakerStartRes   = CmdSpeakerStartRes
 	cmdSpeakerStop       = 0x108
 	cmdStreamCtrlReq     = 0x109
 	cmdStreamCtrlRes     = 0x10A
@@ -80,12 +83,12 @@ const (
 const (
 	ModelC200   = "chuangmi.camera.046c04"
 	ModelC300   = "chuangmi.camera.72ac1"
-	ModelHLC8   = "isa.camera.hlc8"  // CW400
-	ModelHLC8A  = "isa.camera.hlc8a" // CW400, later revision
+	ModelHLC8   = "isa.camera.hlc8"        // CW400
+	ModelHLC8A  = "isa.camera.hlc8a"       // CW400, later revision
 	ModelC400   = "chuangmi.camera.039a04" // C400, newer indoor model
-	Model500DH  = "isa.camera.500dh" // CW500, dual lens
-	ModelCW501D = "isa.camera.cw501d" // CW501D, dual lens
-	Model700SA  = "isa.camera.700sa" // CW700S, hybrid-zoom dual sensor
+	Model500DH  = "isa.camera.500dh"       // CW500, dual lens
+	ModelCW501D = "isa.camera.cw501d"      // CW501D, dual lens
+	Model700SA  = "isa.camera.700sa"       // CW700S, hybrid-zoom dual sensor
 	ModelMod11  = "mxiang.camera.mod11"
 	ModelMoc001 = "mxiang.camera.moc001" // CW300, China
 	ModelMoc006 = "mxiang.camera.moc006" // CW300, global/EU
@@ -96,6 +99,8 @@ const ModelHLC7 = "isa.camera.hlc7"
 
 // Config is everything needed to open a session, as resolved from the cloud.
 type Config struct {
+	Remote        bool
+	PeerID, Init  string
 	Host          string
 	Transport     string // "", "udp" or "tcp"
 	Model         string
@@ -118,16 +123,27 @@ func Dial(cfg Config) (*Client, error) {
 		return nil, fmt.Errorf("miss: shared key: %w", err)
 	}
 
-	conn, err := cs2.Dial(cfg.Host, resolveTransport(cfg.Model, cfg.Transport))
+	var conn *cs2.Conn
+	if cfg.Remote {
+		conn, err = cs2.DialRelay(cfg.PeerID, cfg.Init)
+	} else {
+		conn, err = cs2.Dial(cfg.Host, resolveTransport(cfg.Model, cfg.Transport))
+	}
 	if err != nil {
 		return nil, err
 	}
 
-	if err = login(conn, cfg.ClientPublic, cfg.Sign); err != nil {
+	if err = login(conn, cfg.ClientPublic, cfg.Sign, cfg.Remote); err != nil {
 		_ = conn.Close()
+		if cfg.Remote {
+			return nil, cs2.RelayError("CS2-08")
+		}
 		return nil, err
 	}
 
+	if cfg.Remote {
+		_ = conn.SetDeadline(time.Time{})
+	}
 	return &Client{conn: conn, key: key, model: cfg.Model}, nil
 }
 
@@ -142,8 +158,17 @@ func resolveTransport(model, transport string) string {
 }
 
 // login proves to the camera that the cloud vouched for our ephemeral key.
-func login(conn *cs2.Conn, clientPublic, sign string) error {
+func login(conn *cs2.Conn, clientPublic, sign string, remote bool) error {
 	s := fmt.Sprintf(`{"public_key":"%s","sign":"%s","uuid":"","support_encrypt":0}`, clientPublic, sign)
+	if remote {
+		var nonce [16]byte
+		crand.Read(nonce[:])
+		nonce[6] = nonce[6]&15 | 64
+		nonce[8] = nonce[8]&63 | 128
+		uuid := fmt.Sprintf("%x-%x-%x-%x-%x", nonce[:4], nonce[4:6], nonce[6:8], nonce[8:10], nonce[10:])
+		body, _ := json.Marshal(map[string]any{"public_key": clientPublic, "sign": sign, "uuid": uuid, "support_encrypt": 15})
+		s = string(body)
+	}
 	if err := conn.WriteCommand(cmdAuthReq, []byte(s)); err != nil {
 		return err
 	}
@@ -153,6 +178,15 @@ func login(conn *cs2.Conn, clientPublic, sign string) error {
 		return err
 	}
 
+	if remote {
+		var reply struct {
+			Result string `json:"result"`
+		}
+		if json.Unmarshal(bytes.TrimRight(data, "\x00"), &reply) != nil || reply.Result != "success" {
+			return fmt.Errorf("MISS login failed")
+		}
+		return nil
+	}
 	if !bytes.Contains(data, []byte(`"result":"success"`)) {
 		return fmt.Errorf("miss: auth rejected: %s", data)
 	}
@@ -262,6 +296,10 @@ func resolveQuality(model, quality string) string {
 		// Most cameras call 2 their high quality. A few expose a better 3, and
 		// on others 3 has broken codec parameters, so this is per-model.
 		switch model {
+		case "chuangmi.camera.072ae2", "chuangmi.camera.075ae1":
+			// C300 Dual and CW100 Dual delivered 848x480 on both lenses
+			// with profile 2. Try 3 for High; keep numeric overrides intact.
+			return "3"
 		case ModelC200, ModelC300, ModelHLC8, ModelHLC8A, ModelC400, Model500DH, ModelCW501D, ModelMod11, ModelMoc006:
 			// Measured against a real global/EU CW300 (see scripts/probe-quality.ps1):
 			// profile 2 (the external go2rtc deployment's default, and this bridge's
@@ -292,6 +330,12 @@ func (c *Client) StopMedia() error {
 
 func (c *Client) StartAudio() error {
 	return c.writeCommand(command(cmdAudioStart, ""))
+}
+
+// StopAudio stops the microphone stream. Mi Home sends it beside the video
+// stop when it pauses a recording.
+func (c *Client) StopAudio() error {
+	return c.writeCommand(command(cmdAudioStop, ""))
 }
 
 // Motor operations, as accepted by the CW400 and CW500. Each one moves the lens
@@ -507,4 +551,31 @@ func (c *Client) UnwrapReply(cmd uint32, data []byte) (uint32, []byte, error) {
 	}
 
 	return binary.BigEndian.Uint32(plain), plain[4:], nil
+}
+
+func speakerHeader(codec uint32, size int, ms int64) []byte {
+	h := make([]byte, hdrSize)
+	binary.LittleEndian.PutUint32(h, uint32(size))
+	binary.LittleEndian.PutUint32(h[4:], codec)
+	binary.LittleEndian.PutUint64(h[16:], uint64(ms))
+	return h
+}
+
+func (c *Client) Speaker(action string, codec uint32, frame []byte) error {
+	switch action {
+	case "talk.start":
+		return c.writeCommand(command(cmdSpeakerStartReq, ""))
+	case "talk.stop":
+		return c.writeCommand(command(cmdSpeakerStop, ""))
+	case "talk.frame":
+		if len(frame) == 0 || len(frame) > 1200 || (codec != CodecOPUS && codec != CodecPCMA && codec != CodecPCMU && codec != CodecPCM) {
+			return fmt.Errorf("invalid voice frame")
+		}
+		data, err := crypto.Encode(frame, c.key)
+		if err != nil {
+			return err
+		}
+		return c.conn.WriteSpeaker(speakerHeader(codec, len(data), time.Now().UnixMilli()), data)
+	}
+	return fmt.Errorf("invalid speaker action")
 }

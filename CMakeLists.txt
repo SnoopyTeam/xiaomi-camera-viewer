@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(XiaomiViewer
-    VERSION 0.7.13
-    DESCRIPTION "Native Windows viewer and controller for Xiaomi cameras"
+    VERSION 0.7.29
+    DESCRIPTION "Xiaomi Viewer Dual ES R17"
     LANGUAGES CXX RC)
 
 if(NOT WIN32)
@@ -229,6 +229,8 @@ target_link_libraries(XiaomiViewer PRIVATE
     windowscodecs  # WIC, to decode the sign-in captcha
     ole32          # WASAPI, to play the camera's audio
     shlwapi
+    pdh
+    psapi
     shell32)
 
 target_compile_definitions(XiaomiViewer PRIVATE
@@ -437,4 +439,37 @@ if(BUILD_TESTING)
         target_compile_options(miot_model_tests PRIVATE /W4 /permissive- /EHsc /utf-8)
     endif()
     add_test(NAME miot_models COMMAND miot_model_tests)
+    add_executable(locale_tests tests/LocaleTests.cpp)
+    target_include_directories(locale_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    if(MSVC)
+        target_compile_options(locale_tests PRIVATE /W4 /permissive- /EHsc /utf-8)
+    endif()
+    add_test(NAME locale COMMAND locale_tests)
+
+    # Offline tests, independent of a Xiaomi account and of physical cameras.
+    function(xv_desktop_test name source)
+        add_executable(${name} tests/${source}.cpp)
+        target_include_directories(${name} PRIVATE src include "${GENERATED_DIR}")
+        target_link_libraries(${name} PRIVATE imgui nlohmann_json ffmpeg shell32)
+        if(MSVC)
+            target_compile_options(${name} PRIVATE /utf-8 /EHsc)
+        endif()
+        add_test(NAME ${name} COMMAND ${name})
+    endfunction()
+    xv_desktop_test(mosaic_tests MosaicTests)
+    xv_desktop_test(video_zoom_tests VideoZoomTests)
+    xv_desktop_test(panorama_tests CwPanoramaTests)
+    xv_desktop_test(live_render_tests LiveRenderTests)
+    xv_desktop_test(tray_tests TrayTests)
+    add_executable(process_metrics_tests tests/ProcessMetricsTests.cpp
+        src/render/D3D11Context.cpp src/app/Log.cpp)
+    target_include_directories(process_metrics_tests PRIVATE src include)
+    target_compile_definitions(process_metrics_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_link_libraries(process_metrics_tests PRIVATE d3d11 dxgi user32 pdh psapi)
+    if(MSVC)
+        target_compile_options(process_metrics_tests PRIVATE /utf-8 /EHsc)
+    endif()
+    add_test(NAME process_metrics COMMAND process_metrics_tests)
+
 endif()
+

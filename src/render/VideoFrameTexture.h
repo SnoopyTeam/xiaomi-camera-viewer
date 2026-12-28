@@ -43,6 +43,10 @@ private:
     uint32_t width_ = 0;
     uint32_t height_ = 0;
     DXGI_FORMAT inputFormat_ = DXGI_FORMAT_UNKNOWN;
+    uint32_t requestedLevels_ = 0;
+    ComPtr<ID3D11VideoContext1> video1_;
+    bool colorConfigured_ = false;
+    DXGI_COLOR_SPACE_TYPE lastColor_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
 };
 
 } // namespace xv

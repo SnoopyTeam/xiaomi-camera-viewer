@@ -50,12 +50,15 @@ type Frame struct {
 
 // Config describes one session.
 type Config struct {
-	Host      string
-	Transport string
-	Model     string
-	Channel   string
-	Quality   string
-	Audio     bool
+	Remote       bool
+	PeerID, Init string
+	NativeSD     bool
+	Host         string
+	Transport    string
+	Model        string
+	Channel      string
+	Quality      string
+	Audio        bool
 
 	DevicePublic  string
 	ClientPublic  string
@@ -89,8 +92,10 @@ type reply struct {
 }
 
 type Session struct {
-	client *miss.Client
-	shared *sharedPhysical
+	remote   bool
+	nativeSD bool
+	client   *miss.Client
+	shared   *sharedPhysical
 
 	// Whether this session asked the camera for audio, which is what makes the
 	// silence of an audio-less session worth acting on.
@@ -101,8 +106,23 @@ type Session struct {
 	channel string
 	quality string
 
+	// While a recording is paused the camera sends no media at all, which the
+	// reader would otherwise take for a camera that has gone. pauseMu orders
+	// the reader's deadline against Pause, so neither can leave the other's
+	// deadline in place.
+	pauseMu sync.Mutex
+	paused  bool
+
 	frames chan *Frame
 	done   chan struct{}
+
+	// Configured before the session is handed to the native reader.
+	readTimeout time.Duration
+	// A positive LAN match is short-lived; consumers must re-check after a gap.
+	lanReadyUntil   atomic.Int64
+	lanProbeEnabled atomic.Bool
+	lanProbeChecks  atomic.Uint64
+	lanProbeMatches atomic.Uint64
 
 	closeOnce       sync.Once
 	framesCloseOnce sync.Once
@@ -136,9 +156,10 @@ type Session struct {
 	scrapeN      int
 	rdtReset     atomic.Bool
 
-	audioAsked atomic.Bool
-	lastReply  atomic.Pointer[reply]
-	playbackID atomic.Uint32
+	audioAsked   atomic.Bool
+	lastReply    atomic.Pointer[reply]
+	speakerReply atomic.Pointer[reply]
+	playbackID   atomic.Uint32
 
 	replyMu  sync.Mutex
 	replyLog []reply
@@ -146,8 +167,16 @@ type Session struct {
 	headerMu  sync.Mutex
 	headerLog []string
 
-	Protocol   string
-	RemoteAddr string
+	Protocol          string
+	RemoteAddr        string
+	RemotePTZ         bool           // set only on a verified remote grid session for a motorised primary lens
+	RemoteTalk        bool           // audio opted in, verified primary grid lens only
+	RemoteSD          bool           // dedicated, authenticated read-only microSD session
+	RemoteSDStorage   uint32         // remote session storage channel (0 or experimental C300 10)
+	RemoteSDStarts    map[int64]bool // distinct secondary starts; protected by RemoteSDMu
+	RemoteSDLensProbe bool           // C300 primary session may read lens 2 index counts only
+	RemoteSDMu        sync.Mutex     // one in-band catalogue or file transaction at a time
+	remoteVoice       remoteVoiceGate
 }
 
 // queueDepth is generous enough to ride out a decoder hiccup but short enough
@@ -162,6 +191,7 @@ const replyLogDepth = 32
 // Open connects, authenticates and starts the media flow.
 func Open(cfg Config) (*Session, error) {
 	client, err := miss.Dial(miss.Config{
+		Remote: cfg.Remote, PeerID: cfg.PeerID, Init: cfg.Init,
 		Host:          cfg.Host,
 		Transport:     cfg.Transport,
 		Model:         cfg.Model,
@@ -181,6 +211,8 @@ func Open(cfg Config) (*Session, error) {
 
 	s := &Session{
 		client:     client,
+		remote:     cfg.Remote,
+		nativeSD:   cfg.NativeSD,
 		wantAudio:  cfg.Audio,
 		channel:    cfg.Channel,
 		quality:    cfg.Quality,
@@ -288,6 +320,9 @@ func (s *Session) logReply(r reply) {
 	// Offered before it is logged, because the log is for a probe reading at
 	// its leisure and the feed is for a caller blocked on this very answer.
 	offer(s.replyFeed, r)
+	if r.cmd == miss.CmdSpeakerStartRes {
+		s.speakerReply.Store(&r)
+	}
 
 	s.replyMu.Lock()
 	defer s.replyMu.Unlock()
@@ -318,6 +353,8 @@ func (s *Session) Replies() []string {
 const audioGrace = 3 * time.Second
 
 func (s *Session) reader() {
+	var anchor uint32
+	known := false
 	defer s.end(nil)
 
 	// Some models answer enableaudio in the start command and some appear to
@@ -330,7 +367,8 @@ func (s *Session) reader() {
 	for {
 		// A camera that has gone quiet for ten seconds is gone; without this the
 		// read would block forever and the tile would sit on a frozen image.
-		_ = s.client.SetDeadline(time.Now().Add(10 * time.Second))
+		// A paused recording is quiet on purpose and is waited out instead.
+		s.armDeadline()
 
 		pkt, err := s.client.ReadPacket()
 		if err != nil {
@@ -340,8 +378,23 @@ func (s *Session) reader() {
 
 		s.recordMediaHeader(pkt)
 		frame := toFrame(pkt)
+		// The SD session starts live on lens zero before any playback command.
+		if s.nativeSD && frame != nil && frame.Kind == KindVideo {
+			if !known {
+				anchor = pkt.LensTag()
+				known = true
+			}
+			if pkt.LensTag() != anchor {
+				frame.Kind = 3
+			}
+		}
 		if frame == nil {
 			continue // a codec we do not handle
+		}
+
+		// Discard unsolicited audio on a video-only remote session.
+		if s.remote && !s.wantAudio && frame.Kind == KindAudio {
+			continue
 		}
 
 		if !audioSeen {
@@ -424,7 +477,28 @@ func toFrame(pkt *miss.Packet) *Frame {
 
 // Read blocks for the next access unit.
 func (s *Session) Read() (*Frame, error) {
-	frame, ok := <-s.frames
+	// A relay may keep its control connection alive while an individual
+	// lens stops delivering media. Bound the reader so the grid can retry
+	// or be stopped without waiting forever on a silent remote lens.
+	var frame *Frame
+	var ok bool
+	timeout := s.readTimeout
+	if timeout == 0 && s.Protocol == "cs2-relay" {
+		timeout = 15 * time.Second
+	}
+	if timeout > 0 {
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case frame, ok = <-s.frames:
+		case <-timer.C:
+			err := fmt.Errorf("stream: no media in %s", timeout)
+			s.setErr(err)
+			return nil, err
+		}
+	} else {
+		frame, ok = <-s.frames
+	}
 	if !ok {
 		if e := s.err.Load(); e != nil {
 			return nil, *e
@@ -521,6 +595,11 @@ const indexTimeout = 45 * time.Second
 // This is the only way to learn a clip's start, and a start is the only thing
 // Play accepts, so a player has to read this before it can show anything.
 func (s *Session) Recordings(channel uint32) ([]recordings.Clip, error) {
+	if s.RemoteSD {
+		// A diagnostic can switch indexes after video file transfer.
+		s.requestRDTReset()
+		time.Sleep(rdtPollInterval + 5*time.Millisecond)
+	}
 	payload, err := s.fetchIndex(channel)
 	if err != nil {
 		return nil, err
@@ -542,6 +621,22 @@ func (s *Session) InspectIndex(channel uint32) (recordings.IndexInspect, error) 
 }
 
 func (s *Session) fetchIndex(channel uint32) ([]byte, error) {
+	return s.fetchIndexWithin(channel, indexTimeout)
+}
+
+// Paired playback switches from a file to a catalogue on the same RDT pipe.
+// Reset the assembler before the next request, like FetchRecording does.
+func (s *Session) OtherRecordings(channel uint32) ([]recordings.Clip, error) {
+	s.requestRDTReset()
+	time.Sleep(rdtPollInterval + 5*time.Millisecond)
+	payload, err := s.fetchIndexWithin(channel, 5*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	return recordings.ParseIndex(payload)
+}
+
+func (s *Session) fetchIndexWithin(channel uint32, timeout time.Duration) ([]byte, error) {
 	// Anything already on the feed answers an earlier question.
 	drain(s.rdtFeed)
 
@@ -549,7 +644,7 @@ func (s *Session) fetchIndex(channel uint32) ([]byte, error) {
 		return nil, fmt.Errorf("stream: ask for the recording index: %w", err)
 	}
 
-	deadline := time.After(indexTimeout)
+	deadline := time.After(timeout)
 	for {
 		select {
 		case msg := <-s.rdtFeed:
@@ -562,10 +657,62 @@ func (s *Session) fetchIndex(channel uint32) ([]byte, error) {
 
 		case <-deadline:
 			return nil, fmt.Errorf(
-				"stream: no recording index after %s; the camera may have no card", indexTimeout)
+				"stream: no recording index after %s; the camera may have no card", timeout)
 
 		case <-s.done:
 			return nil, ErrClosed
+		}
+	}
+}
+
+// eventQuiet is how long after the last event page the day is taken as told,
+// for firmware whose page numbers do not reach the total.
+const eventQuiet = 3 * time.Second
+
+// Events reads one day's event index (RDT command 11): the kind of detection
+// behind each event clip. day is the camera's local date, YYYYMMDD. raw keeps
+// the pages as they arrived, for probing firmware whose layout differs.
+func (s *Session) Events(day string) ([]recordings.Event, [][]byte, error) {
+	drain(s.rdtFeed)
+
+	if err := s.mediaClient().SendRDT(recordings.EventCommand, recordings.EventRequest(day)); err != nil {
+		return nil, nil, fmt.Errorf("stream: ask for the event index: %w", err)
+	}
+
+	var (
+		events []recordings.Event
+		pages  [][]byte
+	)
+	deadline := time.After(indexTimeout)
+	var quiet <-chan time.Time
+	for {
+		select {
+		case msg := <-s.rdtFeed:
+			if msg.Cmd != recordings.EventCommand {
+				continue
+			}
+			pages = append(pages, msg.Payload)
+			page, index, total, err := recordings.ParseEvents(msg.Payload)
+			if err != nil {
+				return nil, pages, err
+			}
+			events = append(events, page...)
+			if index >= total {
+				return recordings.MergeEvents(events), pages, nil
+			}
+			quiet = time.After(eventQuiet)
+
+		case <-quiet:
+			return recordings.MergeEvents(events), pages, nil
+
+		case <-deadline:
+			if len(pages) > 0 {
+				return recordings.MergeEvents(events), pages, nil
+			}
+			return nil, nil, fmt.Errorf("stream: no event index after %s", indexTimeout)
+
+		case <-s.done:
+			return nil, pages, ErrClosed
 		}
 	}
 }
@@ -606,15 +753,30 @@ func (s *Session) FetchRecording(start int64, channel uint32) ([]byte, error) {
 	// file reply is mixed into them.
 	time.Sleep(rdtPollInterval + 5*time.Millisecond)
 
+	body := recordings.FileRequest(uint32(start), channel)
+	if s.RemoteSD {
+		// The primary C300 session may also serve an explicitly validated
+		// peer request. API admission checks the channel and exact start.
+		if channel == 10 && (s.RemoteSDStorage == 10 || s.RemoteSDLensProbe) {
+			body = recordings.SecondaryFileRequest(uint32(start))
+		} else if channel != s.RemoteSDStorage {
+			return nil, fmt.Errorf("CS2 SD: session storage channel mismatch")
+		}
+	}
 	if err := s.mediaClient().SendRDT(
 		recordings.FileCommand,
-		recordings.FileRequest(uint32(start), channel),
+		body,
 	); err != nil {
 		return nil, fmt.Errorf("stream: ask for the recording file: %w", err)
 	}
 
-	deadline := time.Now().Add(fileTimeout)
-	ackDeadline := time.Now().Add(fileAckWait)
+	transferTimeout, ackWait := fileTimeout, fileAckWait
+	if s.RemoteSD {
+		// Relay throughput varies. Still bounded and canceled by s.done.
+		transferTimeout, ackWait = 90*time.Second, 20*time.Second
+	}
+	deadline := time.Now().Add(transferTimeout)
+	ackDeadline := time.Now().Add(ackWait)
 	tick := time.NewTicker(50 * time.Millisecond)
 	defer tick.Stop()
 
@@ -628,7 +790,8 @@ func (s *Session) FetchRecording(start int64, channel uint32) ([]byte, error) {
 				largest = len(msg.Payload)
 			}
 			body := recordings.MP4FromRDT(msg.Payload)
-			if recordings.LooksLikeMP4(body) || len(body) > 4096 {
+			if (s.RemoteSD && recordings.CompleteMP4(body)) ||
+				(!s.RemoteSD && (recordings.LooksLikeMP4(body) || len(body) > 4096)) {
 				return body, nil
 			}
 
@@ -641,13 +804,16 @@ func (s *Session) FetchRecording(start int64, channel uint32) ([]byte, error) {
 				return nil, fmt.Errorf(
 					"stream: camera acknowledged the request but sent no file (%s)", sizes)
 			}
+			if s.RemoteSD && recordings.CompleteMP4(body) {
+				return body, nil
+			}
 			if time.Now().After(deadline) {
-				if recordings.LooksLikeMP4(body) && len(body) > 4096 {
+				if !s.RemoteSD && recordings.LooksLikeMP4(body) && len(body) > 4096 {
 					return body, nil
 				}
 				return nil, fmt.Errorf(
 					"stream: no recording file after %s (%d replies, %s, %d chunks)",
-					fileTimeout, n, sizes, s.scrapeChunks())
+					transferTimeout, n, sizes, s.scrapeChunks())
 			}
 
 		case <-s.done:
@@ -771,8 +937,21 @@ const playbackTimeout = 5 * time.Second
 // filefound that then sent no frames, an unanswered request and a dropped
 // session. FetchRecording over RDT is the reliable way to that picture, and is
 // what SdPlayer uses for it.
-func (s *Session) Play(start, end int64, lenses []int) (recordings.Status, error) {
-	return s.playback(recordings.PlaybackRequest(s.nextPlaybackID(), start, end, lenses))
+func (s *Session) PlayNative(entries []recordings.NativeEntry, speed int) (recordings.Status, error) {
+	if !s.nativeSD {
+		return recordings.Status{}, fmt.Errorf("native SD session required")
+	}
+	body, err := recordings.NativeRequest(entries, speed)
+	if err != nil {
+		return recordings.Status{}, err
+	}
+	s.setPaused(false)
+	return s.playback(body)
+}
+
+func (s *Session) Play(start, end int64, lenses []int, opt recordings.PlaybackOptions) (recordings.Status, error) {
+	s.setPaused(false)
+	return s.playback(recordings.PlaybackRequestWith(s.nextPlaybackID(), start, end, lenses, opt))
 }
 
 // StopPlayback returns the camera to the live picture.
@@ -785,7 +964,29 @@ func (s *Session) Play(start, end int64, lenses []int) (recordings.Status, error
 // CW400 resumes on its own, but a CW500 leaves playback and sends nothing at
 // all -- a tile that goes black and stays black, with a session that is still
 // open and still healthy, so nothing anywhere reports a fault.
-func (s *Session) StopPlayback() error {
+//
+// resumeLive is for firmware that leaves playback the way Mi Home does it:
+// stop the media and start it again, with no zero-timestamp request at all.
+// The 2K Pro PTZ (chuangmi.camera.021a04) goes silent after the zero-timestamp
+// request, and also after a bare media start, until the session times out;
+// stop followed by start brings the live picture straight back. The CW400 must
+// not be asked, see below.
+func (s *Session) StopPlayback(resumeLive bool) error {
+	s.setPaused(false)
+	if resumeLive && s.shared == nil {
+		if err := s.client.StopMedia(); err != nil {
+			return fmt.Errorf("stream: stop the recording: %w", err)
+		}
+		// Asked back to back, the start lands while the stop is still being
+		// carried out: one live frame arrives and then nothing until the session
+		// times out. A pause of this length brought the picture back every time.
+		time.Sleep(resumeLiveGap)
+		if err := s.client.StartMedia(s.channel, s.quality, s.wantAudio); err != nil {
+			return fmt.Errorf("stream: ask for the live picture again: %w", err)
+		}
+		return nil
+	}
+
 	if err := s.mediaClient().SendRaw(miss.CmdPlaybackReq, recordings.StopRequest(s.nextPlaybackID())); err != nil {
 		return fmt.Errorf("stream: ask to stop playback: %w", err)
 	}
@@ -799,6 +1000,49 @@ func (s *Session) StopPlayback() error {
 	}
 	return nil
 }
+
+// PausePlayback holds a recording where it is, the way Mi Home's player does:
+// the media is stopped and nothing else is asked, so the session stays in
+// playback with the last picture on screen. Playing again is a new request
+// from the moment that was showing -- the camera has no resume of its own --
+// which needs a camera that can start inside a clip.
+func (s *Session) PausePlayback() error {
+	if s.shared != nil {
+		return fmt.Errorf("stream: pausing is not supported on a shared session")
+	}
+	s.setPaused(true)
+	if err := s.client.StopMedia(); err != nil {
+		return fmt.Errorf("stream: pause the recording: %w", err)
+	}
+	if s.wantAudio {
+		_ = s.client.StopAudio()
+	}
+	return nil
+}
+
+func (s *Session) setPaused(paused bool) {
+	s.pauseMu.Lock()
+	defer s.pauseMu.Unlock()
+	s.paused = paused
+	s.applyDeadlineLocked()
+}
+
+func (s *Session) armDeadline() {
+	s.pauseMu.Lock()
+	defer s.pauseMu.Unlock()
+	s.applyDeadlineLocked()
+}
+
+func (s *Session) applyDeadlineLocked() {
+	if s.paused {
+		_ = s.client.SetDeadline(time.Time{})
+		return
+	}
+	_ = s.client.SetDeadline(time.Now().Add(10 * time.Second))
+}
+
+// resumeLiveGap separates the media stop and start of a resumeLive stop.
+const resumeLiveGap = 300 * time.Millisecond
 
 // nextPlaybackID labels a request so its answer can be told from the answer to
 // the one before it, which matters because a request that is refused and one
@@ -919,6 +1163,9 @@ func (s *Session) mediaClient() *miss.Client {
 func (s *Session) Close() {
 	s.closeOnce.Do(func() {
 		close(s.done)
+		if s.RemoteTalk {
+			s.remoteVoice.close(s.mediaClient().Speaker)
+		}
 		if s.shared != nil {
 			s.shared.detach(s)
 			return
@@ -982,4 +1229,17 @@ func scanAnnexB(b []byte, match func(nal byte) bool) bool {
 		i = start
 	}
 	return false
+}
+
+func (s *Session) Speaker(action string, codec uint32, frame []byte) error {
+	if action == "talk.start" && s.mediaClient().Model() == "chuangmi.camera.075ae1" {
+		s.speakerReply.Store(nil)
+	}
+	if s.Protocol == "cs2-relay" {
+		if !s.RemoteTalk {
+			return fmt.Errorf("CS2: remote talk unavailable")
+		}
+		return s.remoteVoice.command(action, codec, frame, s.mediaClient().Speaker)
+	}
+	return s.mediaClient().Speaker(action, codec, frame)
 }

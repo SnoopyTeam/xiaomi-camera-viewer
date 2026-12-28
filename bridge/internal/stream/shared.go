@@ -151,6 +151,7 @@ func newSharedPhysical(
 	pool *SharedPool, key string, cfg Config,
 ) (*sharedPhysical, *Session, error) {
 	client, err := miss.Dial(miss.Config{
+		Remote: cfg.Remote, PeerID: cfg.PeerID, Init: cfg.Init,
 		Host:          cfg.Host,
 		Transport:     cfg.Transport,
 		Model:         cfg.Model,

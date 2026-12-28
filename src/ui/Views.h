@@ -12,6 +12,9 @@ void drawLoginView(App& app);
 
 // Device discovery: what the account can see, and what is already on the grid.
 void drawCamerasView(App& app);
+void closeCloudPreview(bool wait=false);
+void maintainCloudPreview(App&);
+bool drawCloudTile(App&,CameraStream&,bool,float,float);
 
 void drawCameraDiagnosticsWindow(App& app);
 

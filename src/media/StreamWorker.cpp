@@ -1,4 +1,6 @@
+#include "media/LiveWake.h"
 #include "media/StreamWorker.h"
+#include "media/Voice.h"
 
 #include <algorithm>
 #include <exception>
@@ -51,6 +53,16 @@ StreamWorker::~StreamWorker() {
 
 void StreamWorker::start(D3D11Context& gpu, CameraConfig camera, AccountConfig account,
                          std::optional<std::filesystem::path> rawCapturePath) {
+    startImpl(gpu, std::move(camera), std::move(account), std::move(rawCapturePath), false);
+}
+
+void StreamWorker::startAutoReturnTest(D3D11Context& gpu, CameraConfig camera, AccountConfig account) {
+    if (camera.connection != "auto") return;
+    startImpl(gpu, std::move(camera), std::move(account), std::nullopt, true);
+}
+
+void StreamWorker::startImpl(D3D11Context& gpu, CameraConfig camera, AccountConfig account,
+                             std::optional<std::filesystem::path> rawCapturePath, bool firstRelay) {
     stop();
 
     camera_ = std::move(camera);
@@ -93,11 +105,13 @@ void StreamWorker::start(D3D11Context& gpu, CameraConfig camera, AccountConfig a
 
     setStatus(StreamState::Connecting, "Connecting");
 
-    thread_ = std::thread(&StreamWorker::run, this, &gpu);
+    thread_ = std::thread(&StreamWorker::run, this, &gpu, firstRelay);
     ptzThread_ = std::thread(&StreamWorker::ptzLoop, this);
 }
 
 void StreamWorker::stop() {
+    voiceUntil_=0;
+    if(voiceThread_.joinable()) voiceThread_.join();
     stopping_.store(true, std::memory_order_release);
     ptzSignal_.notify_all();
 
@@ -123,8 +137,9 @@ void StreamWorker::stop() {
     }
 }
 
-void StreamWorker::run(D3D11Context* gpu) {
+void StreamWorker::run(D3D11Context* gpu, bool firstRelay) {
     int attempt = 0;
+    bool preferRelay = firstRelay;
 
     const auto expirePendingRawCapture = [this] {
         if (!rawCapturePath_ || std::chrono::steady_clock::now() < rawCaptureDeadline_) {
@@ -140,7 +155,7 @@ void StreamWorker::run(D3D11Context* gpu) {
 
     while (!stopping_.load(std::memory_order_acquire)) {
         expirePendingRawCapture();
-        const bool connected = session(*gpu);
+        const bool connected = session(*gpu, preferRelay);
         expirePendingRawCapture();
 
         if (stopping_.load(std::memory_order_acquire)) {
@@ -189,8 +204,20 @@ void StreamWorker::run(D3D11Context* gpu) {
     setStatus(StreamState::Idle, "Stopped");
 }
 
-bool StreamWorker::session(D3D11Context& gpu) {
+bool StreamWorker::session(D3D11Context& gpu, bool& preferRelay) {
+    const bool automatic = camera_.connection == "auto";
+    const bool tryRelay = automatic && preferRelay;
+    // A forced relay retry is a one-shot decision. Subsequent failures can
+    // negotiate LAN normally, rather than pinning Auto permanently online.
+    preferRelay = false;
+    {
+        std::scoped_lock lock(statusMutex_);
+        status_.protocol.clear();
+        status_.host.clear();
+    }
     setStatus(StreamState::Connecting, "Negotiating with the camera");
+    if (tryRelay) XV_INFO("Auto route: model={} lens={} trying relay for this attempt",
+                          camera_.model, camera_.channel.empty() ? "0" : camera_.channel);
 
     Json request{
         {"user_id", account_.userId},
@@ -200,6 +227,10 @@ bool StreamWorker::session(D3D11Context& gpu) {
         {"channel", camera_.channel},
         {"quality", camera_.quality},
         {"transport", camera_.transport},
+        {"connection", camera_.connection},
+        {"prefer_relay", tryRelay},
+        {"remote_quality", camera_.remoteQuality},
+        {"remote_audio", camera_.remoteAudio},
         {"audio", camera_.audio},
     };
 
@@ -234,7 +265,14 @@ bool StreamWorker::session(D3D11Context& gpu) {
         status_.host = info.value("host", std::string());
         status_.protocol = info.value("protocol", std::string());
     }
-    setStatus(StreamState::Streaming, "Waiting for the first keyframe");
+    const bool usingRelay = info.value("protocol", std::string{}) == "cs2-relay";
+    if (usingRelay) {
+        XV_INFO("Remote audio: model={} lens={} requested={}", camera_.model,
+                camera_.channel.empty() ? "0" : camera_.channel, camera_.remoteAudio);
+        if (!camera_.remoteAudio) mute();
+    }
+    setStatus(usingRelay || automatic ? StreamState::Connecting : StreamState::Streaming,
+              "Waiting for the first keyframe");
 
     setCurrentStream(stream);
 
@@ -295,10 +333,61 @@ bool StreamWorker::session(D3D11Context& gpu) {
 
     bool sawVideo = false;
     bool sawKeyframe = false;
+    bool autoVideoGap = false;
+    bool returnToLAN = false;
+    constexpr auto kAutoVideoTimeout = 15s;
+    constexpr auto kAutoPoll = 3s;
+    auto lastDecodedActivity = std::chrono::steady_clock::now();
+    auto nextAutoPoll = lastDecodedActivity + kAutoPoll;
+    uint64_t previousDecoded = 0;
+    uint64_t probeChecks = 0;
+    bool probeReported = false;
+
+    // Planned route changes must not cut a requested individual recording or
+    // an active global recording, even though a genuine disconnect still can.
+    const auto canReturnToLAN = [&] {
+        if (voiceState_.load() > 0 || recordingRequested() || recorder_.recording() || rawCapturePending || rawCaptureActive)
+            return false;
+        std::scoped_lock lock(globalRecordMutex_);
+        return globalRecorder_ == nullptr || !globalRecorder_->participates(globalVideoId_);
+    };
 
     while (!stopping_.load(std::memory_order_acquire)) {
         if (!Bridge::instance().readFrame(stream, buffer, meta)) {
             break;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (automatic && !rawCapturePending && !rawCaptureActive &&
+            now - lastDecodedActivity >= kAutoVideoTimeout) {
+            autoVideoGap = true;
+            XV_WARN("Auto route: model={} lens={} no decoded video for 15s ({})",
+                    camera_.model, camera_.channel.empty() ? "0" : camera_.channel,
+                    usingRelay ? "relay" : "LAN");
+            break;
+        }
+        // The Go probe runs independently; this call only reads a fresh
+        // result, never blocks waiting for discovery or opens another session.
+        if (automatic && usingRelay && sawKeyframe && now >= nextAutoPoll) {
+            nextAutoPoll = now + kAutoPoll;
+            if (canReturnToLAN()) {
+                const auto probe = Bridge::instance().streamCommand(stream, Json{{"method", "auto.lanReady"}});
+                if (responseOk(probe)) {
+                    const auto checks = probe.value("checks", uint64_t{0});
+                    if (!probeReported || checks != probeChecks) {
+                        probeReported = true;
+                        probeChecks = checks;
+                        XV_INFO("Auto LAN probe: model={} lens={} enabled={} checks={} matches={}",
+                                camera_.model, camera_.channel.empty() ? "0" : camera_.channel,
+                                probe.value("enabled", false), checks, probe.value("matches", uint64_t{0}));
+                    }
+                }
+                if (responseOk(probe) && probe.value("ready", false)) {
+                    returnToLAN = true;
+                    XV_INFO("Auto route: model={} lens={} LAN identity confirmed, returning to LAN",
+                            camera_.model, camera_.channel.empty() ? "0" : camera_.channel);
+                    break;
+                }
+            }
         }
         if (rawCaptureStopRequested_.exchange(false, std::memory_order_acq_rel)) {
             finishRawCapture(RawCaptureState::Interrupted, "Capture stopped by the user");
@@ -319,7 +408,8 @@ bool StreamWorker::session(D3D11Context& gpu) {
         }
 
         if (meta.kind == XMB_KIND_AUDIO) {
-            serviceAudio(buffer.data(), meta);
+            // No unsolicited remote audio is decoded, recorded or played.
+            if (!usingRelay || camera_.remoteAudio) serviceAudio(buffer.data(), meta);
             continue;
         }
         if (meta.kind != XMB_KIND_VIDEO) {
@@ -430,10 +520,32 @@ bool StreamWorker::session(D3D11Context& gpu) {
                        [this](const AVFrame* frame) { onDecodedFrame(frame); });
 
         {
+            const auto decoded = decoder.framesDecoded();
+            if (decoded != previousDecoded) {
+                if (previousDecoded == 0) {
+                    const auto st = status();
+                    XV_INFO("Live route: model={} lens={} mode={} route={} size={}x{}",
+                            camera_.model, camera_.channel.empty() ? "0" : camera_.channel,
+                            camera_.connection, usingRelay ? "CS2" : "LAN", st.width, st.height);
+                }
+                previousDecoded = decoded;
+                lastDecodedActivity = std::chrono::steady_clock::now();
+            }
             std::scoped_lock lock(statusMutex_);
-            status_.framesDecoded = decoder.framesDecoded();
+            status_.framesDecoded = decoded;
         }
     }
+
+    if (automatic && !usingRelay && !stopping_.load(std::memory_order_acquire)) {
+        // Covers both a silent reader and a LAN stream which delivered bytes
+        // but never produced a decoded picture. A transient healthy LAN drop
+        // still gets one LAN-first retry via the ordinary Auto opener.
+        preferRelay = autoVideoGap || previousDecoded == 0 ||
+            std::chrono::steady_clock::now() - lastDecodedActivity >= kAutoVideoTimeout;
+        if (preferRelay) XV_INFO("Auto route: model={} lens={} scheduling CS2 fallback",
+                               camera_.model, camera_.channel.empty() ? "0" : camera_.channel);
+    }
+    if (returnToLAN) setStatus(StreamState::Reconnecting, "Local camera found; switching to LAN");
 
     if (rawCapturePending || rawCaptureActive) {
         if (rawCaptureStopRequested_.exchange(false, std::memory_order_acq_rel)) {
@@ -449,7 +561,7 @@ bool StreamWorker::session(D3D11Context& gpu) {
 
     // Worth saying out loud: a camera that carried video but no audio after
     // being asked for both is the case where listening silently does nothing.
-    if (camera_.audio && audioCodec_.load(std::memory_order_acquire) == 0 && sawVideo) {
+    if ((usingRelay ? camera_.remoteAudio : camera_.audio) && audioCodec_.load(std::memory_order_acquire) == 0 && sawVideo) {
         XV_WARN("{}: no audio arrived, although the session asked for it", camera_.label());
     }
 
@@ -487,32 +599,23 @@ bool StreamWorker::session(D3D11Context& gpu) {
 }
 
 void StreamWorker::onDecodedFrame(const AVFrame* frame) {
-    AVFrame* copy = av_frame_alloc();
-    if (copy == nullptr) {
-        return;
-    }
-
-    // A reference, not a pixel copy: this just bumps the refcount on the
-    // decoder's D3D11 surface so it survives until the render thread is done.
-    if (av_frame_ref(copy, frame) < 0) {
-        av_frame_free(&copy);
-        return;
-    }
-
+    bool dropped=false;
     {
-        std::scoped_lock lock(statusMutex_);
-        status_.width = frame->width;
-        status_.height = frame->height;
+        std::scoped_lock lock(frameMutex_);
+        dropped=pendingFrame_ && pendingFrame_->data[0];
+        if (dropped) av_frame_unref(pendingFrame_);
+        else if (!pendingFrame_) pendingFrame_=av_frame_alloc();
+        if (!pendingFrame_) return;
+        if (av_frame_ref(pendingFrame_,frame)<0) {
+            av_frame_free(&pendingFrame_);
+            return;
+        }
     }
-
-    std::scoped_lock lock(frameMutex_);
-    if (pendingFrame_ != nullptr) {
-        // The render thread never saw the previous frame; discard it.
-        av_frame_free(&pendingFrame_);
-        std::scoped_lock statusLock(statusMutex_);
-        status_.dropped++;
-    }
-    pendingFrame_ = copy;
+    liveWake().signal();
+    std::scoped_lock lock(statusMutex_);
+    status_.width=frame->width;
+    status_.height=frame->height;
+    if (dropped) ++status_.dropped;
 }
 
 bool StreamWorker::present(D3D11Context& gpu, VideoFrameTexture& texture) {
@@ -520,6 +623,7 @@ bool StreamWorker::present(D3D11Context& gpu, VideoFrameTexture& texture) {
 
     {
         std::scoped_lock lock(frameMutex_);
+        if (!pendingFrame_ || !pendingFrame_->data[0]) return false;
         frame = pendingFrame_;
         pendingFrame_ = nullptr;
     }
@@ -529,6 +633,12 @@ bool StreamWorker::present(D3D11Context& gpu, VideoFrameTexture& texture) {
     }
 
     const bool updated = texture.update(gpu, frame);
+    // Recycle the AVFrame header only. Release the decoder surface immediately.
+    av_frame_unref(frame);
+    {
+        std::scoped_lock lock(frameMutex_);
+        if (!pendingFrame_) std::swap(pendingFrame_,frame);
+    }
     av_frame_free(&frame);
     return updated;
 }
@@ -545,11 +655,29 @@ StreamWorker::Status StreamWorker::status() const {
 }
 
 void StreamWorker::holdPtz(const std::string& direction) {
+    if (status().protocol == "cs2-relay") return;
     {
         std::scoped_lock lock(ptzMutex_);
         ptzHeld_ = direction;
+        ptzSingle_ = false;
+        ptzGeneration_ = generation_.load();
         // Renewing the deadline is what keeps the stepping alive. A caller that
         // stops calling stops the movement, whether or not it says so.
+        ptzHeldUntil_ = std::chrono::steady_clock::now() + kPtzHoldTimeout;
+    }
+    ptzSignal_.notify_one();
+}
+
+void StreamWorker::requestRemotePtzStep(const std::string& direction) {
+    const auto current = status();
+    if (!supportsRemotePtz(camera_) || current.protocol != "cs2-relay" ||
+        current.state != StreamState::Streaming ||
+        (direction != "left" && direction != "right" && direction != "up" && direction != "down")) return;
+    {
+        std::scoped_lock lock(ptzMutex_);
+        ptzHeld_ = direction;
+        ptzSingle_ = true;
+        ptzGeneration_ = generation_.load();
         ptzHeldUntil_ = std::chrono::steady_clock::now() + kPtzHoldTimeout;
     }
     ptzSignal_.notify_one();
@@ -572,6 +700,8 @@ void StreamWorker::setCurrentStream(Bridge::Stream stream) {
     // Taking the lock here also waits out any command already being sent, so a
     // handle is never closed while the PTZ thread is still inside the bridge.
     std::scoped_lock lock(streamMutex_);
+    ++generation_;
+    voiceUntil_=0;
     currentStream_ = stream;
 }
 
@@ -579,10 +709,12 @@ void StreamWorker::ptzLoop() {
     // How often a held direction is repeated. One step is a few degrees, so this
     // sets the panning speed: short enough to feel continuous, long enough that a
     // brief tap nudges the lens instead of throwing it across the room.
-    constexpr auto kStepInterval = std::chrono::milliseconds(300);
+    const auto kStepInterval = std::chrono::milliseconds(ptzRepeatMs(camera_.model));
 
     while (!stopping_.load(std::memory_order_acquire)) {
         std::string direction;
+        bool single = false;
+        unsigned requestGeneration = 0;
 
         {
             std::unique_lock lock(ptzMutex_);
@@ -601,9 +733,14 @@ void StreamWorker::ptzLoop() {
                 continue;
             }
             direction = ptzHeld_;
+            single = ptzSingle_;
+            requestGeneration = ptzGeneration_;
+            // Consume a remote click exactly once. Never renew a hold over CS2.
+            if (single) ptzHeld_.clear();
         }
 
-        sendPtzStep(direction);
+        sendPtzStep(direction, single, requestGeneration);
+        if (single) continue;
 
         // Sit out the interval, but give up the moment the button is released or
         // moves to another direction, so the pad stays responsive.
@@ -687,7 +824,10 @@ void StreamWorker::serviceAudio(const uint8_t* data, const XmbFrame& meta) {
         }
     }
 
-    if (recorder_.recording()) {
+    if (recorder_.recording() && !recordingRequested()) {
+        finishRecording();
+    }
+    if (recorder_.recording() && recordingRequested()) {
         std::string error;
         if (!recorder_.writeAudio(data, meta.size, meta.pts_ms, error)) {
             abandonRecording(error);
@@ -757,8 +897,13 @@ void StreamWorker::serviceRecording(const uint8_t* data, const XmbFrame& meta) {
         // Whatever this session has been carrying. A camera that has sent no
         // audio by now gets a file with no audio track, which is the honest
         // description of what there is to record.
-        const AudioTrack audio{audioCodec_.load(std::memory_order_acquire),
-                               audioRate_.load(std::memory_order_acquire), 1};
+        const bool relay=status().protocol=="cs2-relay";
+        const AudioTrack audio=relay && !camera_.remoteAudio ? AudioTrack{} :
+            AudioTrack{audioCodec_.load(std::memory_order_acquire),
+                       audioRate_.load(std::memory_order_acquire),1};
+        // An audio-enabled remote request waits for the format, not a silent
+        // file with a missing track.
+        if(relay && camera_.remoteAudio && !audio.valid()) return;
 
         const auto recordingStartUtc = std::chrono::system_clock::now();
         std::string error;
@@ -772,6 +917,8 @@ void StreamWorker::serviceRecording(const uint8_t* data, const XmbFrame& meta) {
             status_.recordingError = error;
             return;
         }
+        if(relay) XV_INFO("CS2 recording started: model={} lens={} audio={}",camera_.model,
+            camera_.channel.empty()?"0":camera_.channel,recorder_.hasAudio()?audio::codecName(audio.codec):"off");
     }
 
     std::string error;
@@ -829,6 +976,8 @@ void StreamWorker::finishRecording() {
     const double megabytes = static_cast<double>(recorder_.bytesWritten()) / (1024.0 * 1024.0);
     const double seconds = static_cast<double>(recorder_.durationMs()) / 1000.0;
 
+    if(status().protocol=="cs2-relay") XV_INFO("CS2 recording ended: model={} lens={} audio_track={} audio_written={}",
+        camera_.model,camera_.channel.empty()?"0":camera_.channel,recorder_.hasAudio(),recorder_.wroteAudio());
     recorder_.close();
     XV_INFO("{}: recorded {:.1f} s, {:.1f} MB", camera_.label(), seconds, megabytes);
 
@@ -883,13 +1032,117 @@ std::string StreamWorker::recordingFileName(
     return std::format("{} {}.mkv", name, stamp);
 }
 
-void StreamWorker::sendPtzStep(const std::string& direction) {
+void StreamWorker::talkButton(bool pressed, bool held) {
+    if(!held) { voiceUntil_=0; return; }
+    if(!pressed) {
+        auto last=voiceUntil_.load();
+        const auto now=GetTickCount64();
+        if(last>now) voiceUntil_.compare_exchange_strong(last,now+180);
+        return;
+    }
+    if(stopping_ || voiceState_>0 || !voice::pressed()) return;
+    const auto current = status();
+    if (current.protocol == "cs2-relay" &&
+        (!supportsRemoteTalk(camera_) || current.state != StreamState::Streaming ||
+         current.audio.empty() || current.audible)) return;
+    if(voiceThread_.joinable()) voiceThread_.join();
+    voiceState_=1;
+    voiceUntil_=GetTickCount64()+180;
+    try { voiceThread_=std::thread(&StreamWorker::talkLoop,this); }
+    catch(...) {voiceState_=-1;}
+}
+
+void StreamWorker::talkLoop() {
+    static std::mutex oneMicrophone;
+    std::unique_lock exclusive(oneMicrophone,std::try_to_lock);
+    if(!exclusive) {voiceState_=-1;return;}
+    const unsigned session=generation_.load();
+    const bool remote = status().protocol == "cs2-relay";
+    const bool cw100 = camera_.model == "chuangmi.camera.075ae1";
+    const bool cw100Opus = cw100 && audioCodec_.load() == 4;
+    std::string speakerReply = "not-available";
+    uint64_t sentFrames = 0;
+    const auto limit=GetTickCount64()+30000;
+    bool cancelled=false;
+    auto active=[&] {
+        auto now=GetTickCount64();
+        if(stopping_ || generation_!=session || now>=voiceUntil_ || now>=limit || !voice::pressed()) cancelled=true;
+        return !cancelled;
+    };
+    auto send=[&](const Json& request,bool finish=false) {
+        std::scoped_lock lock(streamMutex_);
+        if(!currentStream_ || generation_!=session || (!finish && !active())) return false;
+        const auto response=Bridge::instance().streamCommand(currentStream_,request);
+        if(cw100 && finish && responseOk(response))
+            speakerReply=response.value("speaker_reply",std::string("not-available"));
+        return responseOk(response);
+    };
+    bool started=false;
+    int result=0;
+    try {
+        voice::Encoder encoder;
+        voice::Mic mic;
+        if(active() && !encoder.open(audioCodec_,audioRate_,cw100Opus?40:20)) result=-2;
+        if(!result && active() && !mic.open(encoder.rate,encoder.samples)) result=-1;
+        if(!result && active() && mic.device) {
+            started=true;
+            if(!send(Json{{"method","talk.start"}})) result=active()?-3:0;
+            if(!result && cw100 && active()) {
+                // Some camera firmware needs time to open its physical speaker.
+                // Do not start the microphone during this cancellable wait.
+                const auto readyAt=GetTickCount64()+1000;
+                while(active() && GetTickCount64()<readyAt) Sleep(10);
+            }
+            if(!result && active() && waveInStart(mic.device)) result=-1;
+            else if(!result && active()) {
+                voiceState_=2;
+                if (remote) XV_INFO("Remote talk: model={} lens=0 started", camera_.model);
+                int index=0;
+                auto last=GetTickCount64();
+                while(active()) {
+                    WAVEHDR& h=mic.buffers[index];
+                    if(!(h.dwFlags&WHDR_DONE)) {
+                        if(GetTickCount64()-last>1000) {result=-1;break;}
+                        Sleep(3);
+                        continue;
+                    }
+                    last=GetTickCount64();
+                    if(h.dwBytesRecorded!=h.dwBufferLength) {result=-1;break;}
+                    auto data=encoder.encode(h.lpData);
+                    if(data.empty()) {result=-2;break;}
+                    if(!send(Json{{"method","talk.frame"},{"voice",data},{"cmd",encoder.wire}})) {
+                        result=active()?-3:0;
+                        break;
+                    }
+                    ++sentFrames;
+                    if(waveInAddBuffer(mic.device,&h,sizeof(h))) {result=-1;break;}
+                    index=(index+1)%4;
+                }
+            }
+        }
+    } catch(...) {result=-3;}
+    if(started) {
+        try { if(!send(Json{{"method","talk.stop"}},true) && generation_==session) result=-3; }
+        catch(...) {result=-3;}
+    }
+    if (remote) XV_INFO("Remote talk: model={} lens=0 ended frames={} result={}", camera_.model, sentFrames, result);
+    if(cw100) XV_INFO("CW100 voice: route={} duration_ms={} frames={} result={} reply={}",
+        remote?"CS2":"LAN",cw100Opus?40:20,sentFrames,result,speakerReply);
+    if(result) XV_WARN("Push-to-talk ended with error {}",result);
+    voiceUntil_=0;
+    voiceState_=result;
+}
+
+void StreamWorker::sendPtzStep(const std::string& direction, bool remoteOnly, unsigned generation) {
     // Holding the stream lock for the send also keeps the handle alive for its
     // duration, which is why the session retires the handle under the same lock.
     std::scoped_lock lock(streamMutex_);
-    if (currentStream_ == nullptr) {
-        return; // between sessions; the press has nowhere to go
+    if (currentStream_ == nullptr || generation_.load() != generation) {
+        return; // between sessions; never send a queued press to a new handle
     }
+    const auto current = status();
+    if ((current.protocol == "cs2-relay") != remoteOnly ||
+        (remoteOnly && (!supportsRemotePtz(camera_) || current.state != StreamState::Streaming))) return;
 
     const Json response = Bridge::instance().streamCommand(
         currentStream_, Json{{"method", "ptz.step"}, {"direction", direction}});
@@ -900,7 +1153,8 @@ void StreamWorker::sendPtzStep(const std::string& direction) {
         return;
     }
 
-    XV_DEBUG("{}: pan/tilt step {}", camera_.label(), direction);
+    if (remoteOnly) XV_INFO("Remote PTZ: model={} lens=0 direction={} sent", camera_.model, direction);
+    else XV_DEBUG("{}: pan/tilt step {}", camera_.label(), direction);
 }
 
 } // namespace xv

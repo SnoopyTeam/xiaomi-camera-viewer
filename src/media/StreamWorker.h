@@ -104,6 +104,9 @@ public:
 
     void start(D3D11Context& gpu, CameraConfig camera, AccountConfig account,
                std::optional<std::filesystem::path> rawCapturePath = std::nullopt);
+    // One-shot diagnostic: start Auto through CS2, then use its normal
+    // identity-checked return to LAN. No settings are changed.
+    void startAutoReturnTest(D3D11Context& gpu, CameraConfig camera, AccountConfig account);
     void stop();
 
     [[nodiscard]] bool running() const { return running_.load(std::memory_order_acquire); }
@@ -118,7 +121,11 @@ public:
     // Holds a pan/tilt direction down. The camera moves a fixed step per command
     // and stops by itself, so a held direction is repeated until released.
     // Sending happens on a worker thread, so the UI never blocks on the network.
+    // UI thread only. A fresh click starts a session, renewals never restart it.
+    void talkButton(bool pressed, bool held);
+    int talkState() const { return voiceState_.load(); }
     void holdPtz(const std::string& direction);
+    void requestRemotePtzStep(const std::string& direction);
     void releasePtz();
 
     // Asks for the stream to be written to a file under `directory`.
@@ -154,14 +161,16 @@ public:
     }
 
 private:
-    void run(D3D11Context* gpu);
-    bool session(D3D11Context& gpu);
+    void startImpl(D3D11Context& gpu, CameraConfig camera, AccountConfig account,
+                   std::optional<std::filesystem::path> rawCapturePath, bool firstRelay);
+    void run(D3D11Context* gpu, bool firstRelay);
+    bool session(D3D11Context& gpu, bool& preferRelay);
     void onDecodedFrame(const AVFrame* frame);
 
     void setStatus(StreamState state, const std::string& message);
 
     void ptzLoop();
-    void sendPtzStep(const std::string& direction);
+    void sendPtzStep(const std::string& direction, bool remoteOnly, unsigned generation);
     void setCurrentStream(Bridge::Stream stream);
 
     // Everything one audio access unit is used for: remembering the format,
@@ -200,6 +209,11 @@ private:
     AVFrame* pendingFrame_ = nullptr;
 
     // The live session handle, republished each time a session is established.
+    void talkLoop();
+    std::thread voiceThread_;
+    std::atomic<int> voiceState_{0};
+    std::atomic<uint64_t> voiceUntil_{0};
+    std::atomic<unsigned> generation_{0};
     std::mutex streamMutex_;
     Bridge::Stream currentStream_ = nullptr;
 
@@ -212,6 +226,8 @@ private:
     // The direction currently held down, empty when nothing is, and when that
     // hold expires unless it is renewed.
     std::string ptzHeld_;
+    bool ptzSingle_ = false;
+    unsigned ptzGeneration_ = 0;
     std::chrono::steady_clock::time_point ptzHeldUntil_{};
 
     // The audio format seen this session. The recorder needs it before it can

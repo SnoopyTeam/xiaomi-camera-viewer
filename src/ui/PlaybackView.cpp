@@ -1,4 +1,5 @@
 #include "ui/Views.h"
+#include "ui/VideoZoom.h"
 
 #include <imgui.h>
 #include <imgui_impl_dx11.h>
@@ -12,19 +13,11 @@
 
 #include "app/App.h"
 #include "app/Theme.h"
+#include "ui/Locale.h"
 
 namespace xv {
 namespace {
 
-struct PlaybackZoomState {
-    int tile = -1;
-    ImVec2 center = ImVec2(0.5f, 0.5f);
-};
-
-PlaybackZoomState& playbackZoomState() {
-    static PlaybackZoomState state;
-    return state;
-}
 
 struct PlaybackSeekState {
     bool dragging = false;
@@ -131,13 +124,13 @@ bool drawToolbar(App& app) {
     bool leave = false;
     if (ImGui::BeginChild("##playback-toolbar", ImVec2(0, 0),
                           ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Borders)) {
-        if (ImGui::Button("Open...")) {
+        if (ImGui::Button(i18n::tr("Open..."))) {
             app.openRecordingDialog();
         }
         ImGui::SameLine();
 
         ImGui::BeginDisabled(!status.open || status.failed);
-        if (ImGui::Button(status.playing ? "Pause" : "Play")) {
+        if (ImGui::Button(status.playing ? i18n::tr("Pause") : i18n::tr("Play"))) {
             player.toggle();
         }
         ImGui::SameLine();
@@ -164,33 +157,33 @@ bool drawToolbar(App& app) {
             seeking.dragging = false;
             player.seek(position);
         }
-        ImGui::SetItemTooltip("Seek to the previous keyframe on release (Left/Right: 5 seconds)");
+        ImGui::SetItemTooltip(i18n::tr("Seek to the previous keyframe on release (Left/Right: 5 seconds)"));
         ImGui::EndDisabled();
 
         ImGui::SameLine();
-        if (ImGui::Button("Back to live")) {
+        if (ImGui::Button(i18n::tr("Back to live"))) {
             leave = true;
         }
 
         bool focused = app.playbackFocused();
-        if (ImGui::Checkbox("Focus one track", &focused)) {
+        if (ImGui::Checkbox(i18n::tr("Focus one track"), &focused)) {
             app.setPlaybackFocused(focused);
         }
-        ImGui::SetItemTooltip("Double-clicking a video does the same (F)");
+        ImGui::SetItemTooltip(i18n::tr("Double-clicking a video does the same (F)"));
 
         ImGui::SameLine();
-        ImGui::TextColored(theme::kMuted, "Audio");
+        ImGui::TextColored(theme::kMuted, i18n::tr("Audio"));
         ImGui::SameLine();
 
         const auto& audios = player.audios();
-        const char* preview = "Mute";
+        const char* preview = i18n::tr("Mute");
         if (status.selectedAudio >= 0 &&
             status.selectedAudio < static_cast<int>(audios.size())) {
             preview = audios[static_cast<size_t>(status.selectedAudio)].title.c_str();
         }
         ImGui::SetNextItemWidth(240.0f);
         if (ImGui::BeginCombo("##playback-audio", preview)) {
-            if (ImGui::Selectable("Mute", status.selectedAudio < 0)) {
+            if (ImGui::Selectable(i18n::tr("Mute"), status.selectedAudio < 0)) {
                 player.setAudioTrack(-1);
             }
             for (size_t i = 0; i < audios.size(); ++i) {
@@ -210,7 +203,7 @@ bool drawToolbar(App& app) {
         if (status.recordingStartUtcMs >= 0) {
             const std::string localTime =
                 localRecordingTime(status.recordingStartUtcMs + shownMs);
-            ImGui::TextColored(theme::kMuted, "Recorded time: %s", localTime.c_str());
+            ImGui::TextColored(theme::kMuted, i18n::tr("Recorded time: %s"), localTime.c_str());
         }
 
         const std::string& openError = app.playbackError();
@@ -247,7 +240,7 @@ void drawTile(App& app, size_t index, ImVec2 size, bool selected) {
         const ImVec2 available = ImGui::GetContentRegionAvail();
         constexpr float footerHeight = 26.0f;
         const float videoHeight = std::max(available.y - footerHeight, 1.0f);
-        bool zoomActive = false;
+        bool zoomActive = false, zoomReset = false;
 
         if (texture != nullptr && texture->ready()) {
             ImVec2 drawSize;
@@ -256,53 +249,23 @@ void drawTile(App& app, size_t index, ImVec2 size, bool selected) {
                       static_cast<float>(texture->height()), drawSize, offset);
             const ImVec2 imageOrigin(origin.x + offset.x, origin.y + offset.y);
             const ImVec2 imageEnd(imageOrigin.x + drawSize.x, imageOrigin.y + drawSize.y);
-            const bool imageHovered = ImGui::IsMouseHoveringRect(imageOrigin, imageEnd);
-            ImGuiIO& io = ImGui::GetIO();
-            PlaybackZoomState& zoom = playbackZoomState();
-
-            const float factor = app.config().liveViewZoom;
-            const float visibleSpan = 1.0f / factor;
-            const float halfSpan = visibleSpan * 0.5f;
-
-            if (imageHovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
-                app.setPlaybackSelected(static_cast<int>(index));
-                if (factor > 1.0f) {
-                    zoom.tile = static_cast<int>(index);
-                    const float pointerX =
-                        std::clamp((io.MousePos.x - imageOrigin.x) / drawSize.x, 0.0f, 1.0f);
-                    const float pointerY =
-                        std::clamp((io.MousePos.y - imageOrigin.y) / drawSize.y, 0.0f, 1.0f);
-                    zoom.center.x = pointerX + (0.5f - pointerX) * visibleSpan;
-                    zoom.center.y = pointerY + (0.5f - pointerY) * visibleSpan;
-                }
-            }
-
-            zoomActive = zoom.tile == static_cast<int>(index) &&
-                         ImGui::IsMouseDown(ImGuiMouseButton_Right);
-            if (zoomActive) {
-                if (!ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
-                    zoom.center.x -= io.MouseDelta.x * visibleSpan / drawSize.x;
-                    zoom.center.y -= io.MouseDelta.y * visibleSpan / drawSize.y;
-                }
-                zoom.center.x = std::clamp(zoom.center.x, halfSpan, 1.0f - halfSpan);
-                zoom.center.y = std::clamp(zoom.center.y, halfSpan, 1.0f - halfSpan);
-            }
-
-            const ImVec2 uv0 = zoomActive
-                                   ? ImVec2(zoom.center.x - halfSpan, zoom.center.y - halfSpan)
-                                   : ImVec2(0.0f, 0.0f);
-            const ImVec2 uv1 = zoomActive
-                                   ? ImVec2(zoom.center.x + halfSpan, zoom.center.y + halfSpan)
-                                   : ImVec2(1.0f, 1.0f);
+            const bool imageHovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem) &&
+                ImGui::IsMouseHoveringRect(imageOrigin, imageEnd);
+            if (imageHovered && ImGui::IsMouseClicked(1)) app.setPlaybackSelected(static_cast<int>(index));
+            const auto crop = videoZoom("file/" + player.status().fileName + "/" + std::to_string(index),
+                imageOrigin, drawSize, app.config().liveViewZoom, imageHovered, zoomReset);
+            zoomActive = crop.scale > 1.f;
+            const ImVec2 uv0(crop.x, crop.y), uv1(crop.x + crop.span(), crop.y + crop.span());
 
             ImGui::SetCursorScreenPos(imageOrigin);
             ImDrawList* drawList = ImGui::GetWindowDrawList();
             drawList->AddCallback(useMipSampler, app.gpu().mipSampler());
             ImGui::Image(reinterpret_cast<ImTextureID>(texture->view()), drawSize, uv0, uv1);
             drawList->AddCallback(ImGui::GetPlatformIO().DrawCallback_ResetRenderState, nullptr);
+            zoomBadge(imageOrigin, crop.scale);
         } else {
             ImGui::Dummy(ImVec2(available.x, 0));
-            ui::centeredNote("Waiting for video...", available.x, videoHeight);
+            ui::centeredNote(i18n::tr("Waiting for video..."), available.x, videoHeight);
         }
 
         ImGui::SetCursorScreenPos(origin);
@@ -315,7 +278,7 @@ void drawTile(App& app, size_t index, ImVec2 size, bool selected) {
         if (ImGui::IsItemClicked()) {
             app.setPlaybackSelected(static_cast<int>(index));
         }
-        if (ImGui::IsItemHovered() &&
+        if (!zoomReset && ImGui::IsItemHovered() &&
             ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
             app.setPlaybackSelected(static_cast<int>(index));
             app.setPlaybackFocused(!app.playbackFocused());
@@ -344,10 +307,6 @@ void drawPlaybackView(App& app) {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12, 12));
     ImGui::BeginChild("##playback-root", ImVec2(0, 0), ImGuiChildFlags_None);
 
-    if (!ImGui::IsMouseDown(ImGuiMouseButton_Right) ||
-        ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
-        playbackZoomState().tile = -1;
-    }
 
     if (drawToolbar(app)) {
         ImGui::EndChild();
@@ -360,7 +319,7 @@ void drawPlaybackView(App& app) {
     const auto& tracks = player.videos();
     if (tracks.empty()) {
         const ImVec2 available = ImGui::GetContentRegionAvail();
-        ui::centeredNote("Open a Xiaomi Viewer MKV recording to play it.", available.x,
+        ui::centeredNote(i18n::tr("Open a Xiaomi Viewer MKV recording to play it."), available.x,
                          available.y);
         ImGui::EndChild();
         ImGui::PopStyleVar();
