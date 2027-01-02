@@ -72,7 +72,7 @@ int WINAPI wWinMain(_In_ HINSTANCE, _In_opt_ HINSTANCE, _In_ PWSTR commandLine, 
     }
     ::LocalFree(argv);
     if (!error.empty()) {
-        ::MessageBoxA(nullptr, error.c_str(), "Xiaomi Camera Viewer update failed",
+        ::MessageBoxA(nullptr, error.c_str(), "Xiaomi Viewer Dual ES update failed",
                       MB_ICONERROR | MB_OK);
         return 1;
     }

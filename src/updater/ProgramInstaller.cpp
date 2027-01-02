@@ -141,7 +141,7 @@ void startViewer(const std::filesystem::path& directory) {
     PROCESS_INFORMATION process{};
     if (!::CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE,
                           0, nullptr, directory.c_str(), &startup, &process)) {
-        throw std::runtime_error(std::format("Could not start Xiaomi Camera Viewer (Windows error {}).",
+        throw std::runtime_error(std::format("Could not start Xiaomi Viewer Dual ES (Windows error {}).",
                                              ::GetLastError()));
     }
     ::CloseHandle(process.hThread);
@@ -151,7 +151,7 @@ void startViewer(const std::filesystem::path& directory) {
                         ::GetExitCodeProcess(process.hProcess, &exitCode) != 0;
     ::CloseHandle(process.hProcess);
     if (wait == WAIT_FAILED || exited) {
-        throw std::runtime_error(std::format("Xiaomi Camera Viewer exited immediately{}.",
+        throw std::runtime_error(std::format("Xiaomi Viewer Dual ES exited immediately{}.",
                                              exited ? std::format(" (exit code {})", exitCode) : ""));
     }
 }

@@ -70,7 +70,7 @@ struct Desktop {
         n.uCallbackMessage=callback;
         n.hIcon=reinterpret_cast<HICON>(GetClassLongPtrW(window,GCLP_HICONSM));
         if(!n.hIcon) n.hIcon=LoadIconW(nullptr,IDI_APPLICATION);
-        wcscpy_s(n.szTip,L"Xiaomi Viewer Dual ES R17");
+        wcscpy_s(n.szTip,L"Xiaomi Viewer Dual ES");
         return n;
     }
     void remove() {

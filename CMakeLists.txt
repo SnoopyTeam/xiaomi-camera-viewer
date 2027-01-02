@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(XiaomiViewer
-    VERSION 0.7.43
-    DESCRIPTION "Xiaomi Viewer Dual ES R60"
+    VERSION 0.7.44
+    DESCRIPTION "Xiaomi Viewer Dual ES R61"
     LANGUAGES CXX RC)
 
 if(NOT WIN32)
@@ -49,9 +49,9 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 # Keep the project version above as the only hand-written version in the tree,
 # and feed it to the executable, manifest and Go bridge so Explorer and crash
 # reports identify every binary in a release consistently.
-set(XV_PRODUCT_NAME "Xiaomi Camera Viewer")
-set(XV_PUBLISHER "Xiaomi Camera Viewer contributors")
-set(XV_COPYRIGHT "Copyright (c) 2026 ${XV_PUBLISHER}")
+set(XV_PRODUCT_NAME "Xiaomi Viewer Dual ES")
+set(XV_PUBLISHER "SnoopyTeam")
+set(XV_COPYRIGHT "Copyright (c) 2026 Xiaomi Camera Viewer contributors")
 set(XV_VERSION_FULL "${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}.${PROJECT_VERSION_PATCH}.0")
 
 set(GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")

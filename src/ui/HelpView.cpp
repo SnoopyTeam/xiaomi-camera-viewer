@@ -558,64 +558,55 @@ void drawDiagnosticsHelp(App& app) {
 }
 
 void drawAbout() {
+    // The fork owns its update channel; the upstream project remains credited separately.
+    constexpr const char* repository = "https://github.com/SnoopyTeam/xiaomi-camera-viewer";
+    constexpr const char* releases = "https://github.com/SnoopyTeam/xiaomi-camera-viewer/releases";
+    constexpr const char* upstream = "https://github.com/lubos-hnanicek/xiaomi-camera-viewer";
+    ImGui::SeparatorText(XV_PRODUCT_NAME);
     if (i18n::spanish) {
-        ImGui::SeparatorText("Xiaomi Camera Viewer");
         ImGui::Text("Versión %s (%s)", XV_VERSION, XV_ARCHITECTURE);
-        ImGui::TextWrapped("R51 - Galeria PNG y gestion de camaras - Base %s", XV_GIT_COMMIT);
-        ImGui::TextLinkOpenURL("Proyecto en GitHub", "https://github.com/lubos-hnanicek/xiaomi-camera-viewer");
-        bullet("Ctrl + Mayús + F5 vuelve a dibujar la ventana sin reconectar las cámaras.");
+        ImGui::TextWrapped("%s | Compilación %s", XV_DESCRIPTION, XV_GIT_COMMIT);
+        ImGui::TextColored(theme::kMuted, "Bridge %s", Bridge::instance().version().c_str());
+        ImGui::TextColored(theme::kMuted, "Dear ImGui %s", ImGui::GetVersion());
+        ImGui::SeparatorText("Proyecto y actualizaciones");
+        paragraph("Edición Dual ES mantenida por SnoopyTeam, basada en el proyecto original Xiaomi Camera Viewer.");
+        ImGui::TextLinkOpenURL("Repositorio Dual ES (SnoopyTeam)", repository);
+        ImGui::TextLinkOpenURL("Versiones y actualizaciones (GitHub Releases)", releases);
+        paragraph("Ayuda > Buscar actualizaciones consulta exclusivamente el canal estable Dual ES de este repositorio. La descarga comienza al confirmar y se verifica su integridad antes de instalar. No instala versiones del proyecto original.");
         ImGui::SeparatorText("Privacidad");
         paragraph("En modo Local, el vídeo y el audio viajan por la red local. En modo Online (CS2), y cuando Auto usa CS2, el vídeo y el audio remoto opcional viajan mediante el relay. El inicio de sesión, la lista de dispositivos y los ajustes de cámara usan los servidores de Xiaomi. El token de la cuenta se guarda cifrado con tu cuenta de Windows.");
-        paragraph("La búsqueda de actualizaciones consulta GitHub. Instalar la versión oficial puede sustituir las modificaciones locales.");
-        ImGui::SeparatorText("Créditos");
-        paragraph("El protocolo se basa en go2rtc de Alexey Khit, con licencia MIT. Consulta THIRD-PARTY-NOTICES.md para conocer las demás licencias.");
+        paragraph("Sin telemetría ni informes de fallos. La comprobación de actualizaciones consulta únicamente GitHub; no envía datos de cámaras, credenciales ni grabaciones.");
+        ImGui::SeparatorText("Créditos y licencias");
+        paragraph("Proyecto original de lubos-hnanicek y colaboradores. El protocolo se basa en go2rtc de Alexey Khit, con licencia MIT. Consulta LICENSE y THIRD-PARTY-NOTICES.md para conocer las licencias y atribuciones.");
+        ImGui::TextLinkOpenURL("Proyecto original (lubos-hnanicek)", upstream);
         ImGui::TextLinkOpenURL("go2rtc", "https://github.com/AlexxIT/go2rtc");
         ImGui::TextLinkOpenURL("Política de privacidad de Xiaomi", "https://privacy.mi.com/all/en_US");
         aside("Proyecto independiente, sin afiliación ni soporte oficial de Xiaomi.");
         return;
     }
-    if (i18n::chinese) paragraph("以下作者、授權與技術資訊保留英文原文。");
-    ImGui::SeparatorText("Xiaomi Camera Viewer");
-
+    if (i18n::chinese) paragraph("以下版本及项目说明使用英文。");
     ImGui::Text(i18n::tr("Version %s"), XV_VERSION);
     ImGui::Text(i18n::tr("Architecture %s"), XV_ARCHITECTURE);
-    ImGui::Text(i18n::tr("Commit %s"), XV_GIT_COMMIT);
+    ImGui::TextWrapped("%s | %s", XV_DESCRIPTION, XV_GIT_COMMIT);
     ImGui::TextColored(theme::kMuted, "Bridge %s", Bridge::instance().version().c_str());
     ImGui::TextColored(theme::kMuted, "Dear ImGui %s", ImGui::GetVersion());
-    ImGui::TextLinkOpenURL("GitHub project", "https://github.com/lubos-hnanicek/xiaomi-camera-viewer");
-    ImGui::Dummy(ImVec2(0, 10));
 
-    paragraph("A native Windows viewer for Xiaomi CW400 and CW500 cameras, with provisional "
-              "support for the CW300, C301, C701 and CW700S. One executable, no Docker, no WSL, no "
-              "browser.");
-
+    ImGui::SeparatorText("Project and updates");
+    paragraph("Dual ES edition maintained by SnoopyTeam, based on the original Xiaomi Camera Viewer project.");
+    ImGui::TextLinkOpenURL("Dual ES repository (SnoopyTeam)", repository);
+    ImGui::TextLinkOpenURL("Releases and updates", releases);
+    paragraph("Help > Check for updates checks only the stable Dual ES channel in this repository. Downloads require confirmation and are verified before installation. Upstream releases are not installed.");
     ImGui::SeparatorText(i18n::tr("Privacy"));
-
-    bullet("Signing in, listing cameras and reading or writing settings go to Xiaomi's servers in "
-           "the region you pick, and are handled by Xiaomi under their privacy policy.");
+    bullet("Signing in, listing cameras and reading or writing settings go to Xiaomi's servers in the region you pick, and are handled by Xiaomi under their privacy policy.");
     bullet("In Local mode, video and audio travel directly between the cameras and this PC. Online CS2 (including Auto fallback) carries video and optional audio through the relay.");
-    bullet("There is no telemetry or crash reporting. By default, the app checks GitHub for a "
-           "newer stable release after launch and shows an update button if one is available. "
-           "This can be disabled in File -> Configuration; manual checks still work. No "
-           "package is downloaded until you confirm.");
-    bullet("The account token is stored on this PC only, encrypted with your Windows account key "
-           "so another account cannot read it.");
-    ImGui::Dummy(ImVec2(0, 10));
+    bullet("There is no telemetry or crash reporting. The update check contacts GitHub only, without sending camera data, credentials or recordings.");
+    bullet("The account token is stored on this PC only, encrypted with your Windows account key so another account cannot read it.");
 
     ImGui::SeparatorText(i18n::tr("Credits"));
-
-    paragraph("The Xiaomi protocol implementation is derived from go2rtc by Alexey Khit, under the "
-              "MIT license. This project would not exist without that reverse-engineering work. "
-              "THIRD-PARTY-NOTICES.md beside the executable lists every dependency and its "
-              "license.");
-
+    paragraph("Original project by lubos-hnanicek and contributors. The Xiaomi protocol implementation is derived from go2rtc by Alexey Khit, under the MIT license. LICENSE and THIRD-PARTY-NOTICES.md beside the executable list licenses and attributions.");
+    ImGui::TextLinkOpenURL("Original project (lubos-hnanicek)", upstream);
     ImGui::TextLinkOpenURL("go2rtc", "https://github.com/AlexxIT/go2rtc");
-    ImGui::SameLine();
-    ImGui::TextColored(theme::kMuted, "|");
-    ImGui::SameLine();
     ImGui::TextLinkOpenURL("Xiaomi's privacy policy", "https://privacy.mi.com/all/en_US");
-    ImGui::Dummy(ImVec2(0, 10));
-
     aside("Not affiliated with, endorsed by, or supported by Xiaomi.");
 }
 

@@ -157,7 +157,7 @@ inline void notify(App& app,const std::string& name){
     if(n>0){wide.resize(n);MultiByteToWideChar(CP_UTF8,0,text.data(),int(text.size()),wide.data(),n);}
     NOTIFYICONDATAW icon{};icon.cbSize=sizeof(icon);icon.hWnd=app.windowHandle();icon.uID=17;
     icon.uFlags=NIF_INFO;icon.dwInfoFlags=NIIF_INFO;
-    wcsncpy_s(icon.szInfo,wide.c_str(),_TRUNCATE);wcsncpy_s(icon.szInfoTitle,L"Xiaomi Camera Viewer",_TRUNCATE);
+    wcsncpy_s(icon.szInfo,wide.c_str(),_TRUNCATE);wcsncpy_s(icon.szInfoTitle,L"Xiaomi Viewer Dual ES",_TRUNCATE);
     Shell_NotifyIconW(NIM_MODIFY,&icon);
 }
 inline std::string utf8(const std::filesystem::path& path){const auto v=path.u8string();return {v.begin(),v.end()};}

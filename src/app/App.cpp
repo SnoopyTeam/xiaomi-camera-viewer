@@ -50,7 +50,7 @@ namespace {
 
 tray::Desktop desktop;
 constexpr wchar_t kWindowClass[] = L"XiaomiViewerWindow";
-constexpr wchar_t kWindowTitle[] = L"Xiaomi Camera Viewer";
+constexpr wchar_t kWindowTitle[] = L"Xiaomi Viewer Dual ES";
 
 // Where the window opens when there is nothing saved, or when what was saved
 // would put it somewhere it cannot be reached.
@@ -1070,7 +1070,7 @@ int App::run(HINSTANCE instance, int showCommand) {
     const SingleInstance onlyInstance(kSingleInstanceName);
     if (!onlyInstance.claimed()) {
         if (!activateRunningInstance(kWindowClass)) {
-            ::MessageBoxW(nullptr, L"Xiaomi Camera Viewer is already running.", kWindowTitle,
+            ::MessageBoxW(nullptr, L"Xiaomi Viewer Dual ES is already running.", kWindowTitle,
                           MB_ICONINFORMATION | MB_OK);
         }
         return 0;
@@ -1082,7 +1082,7 @@ int App::run(HINSTANCE instance, int showCommand) {
     desktop.load(AppConfig::directory(),config_.uiSpanish);
     struct TrayCleanup { ~TrayCleanup(){desktop.remove();} } trayCleanup;
     log::init(AppConfig::logPath());
-    XV_INFO("Xiaomi Camera Viewer {} starting", XV_VERSION);
+    XV_INFO("Xiaomi Viewer Dual ES {} starting", XV_VERSION);
 
     if (!onlyInstance.error().empty()) {
         XV_WARN("could not check whether another copy is already running: {}",
@@ -1092,18 +1092,18 @@ int App::run(HINSTANCE instance, int showCommand) {
     std::string error;
 
     if (!createWindow(instance, showCommand, error)) {
-        ::MessageBoxA(nullptr, error.c_str(), "Xiaomi Camera Viewer", MB_ICONERROR | MB_OK);
+        ::MessageBoxA(nullptr, error.c_str(), "Xiaomi Viewer Dual ES", MB_ICONERROR | MB_OK);
         return 1;
     }
 
     if (!gpu_.initialize(window_, error)) {
         XV_ERROR("{}", error);
-        ::MessageBoxA(window_, error.c_str(), "Xiaomi Camera Viewer", MB_ICONERROR | MB_OK);
+        ::MessageBoxA(window_, error.c_str(), "Xiaomi Viewer Dual ES", MB_ICONERROR | MB_OK);
         return 1;
     }
 
     if (!setupImGui()) {
-        ::MessageBoxA(window_, "Could not initialise the user interface.", "Xiaomi Camera Viewer",
+        ::MessageBoxA(window_, "Could not initialise the user interface.", "Xiaomi Viewer Dual ES",
                       MB_ICONERROR | MB_OK);
         return 1;
     }
@@ -1669,7 +1669,7 @@ void App::drawMenuBar() {
             helpTab_ = kHelpTabAbout;
         }
         ImGui::Separator();
-        ImGui::TextDisabled("Xiaomi Camera Viewer %s", XV_VERSION);
+        ImGui::TextDisabled("%s %s", XV_PRODUCT_NAME, XV_VERSION);
         ImGui::TextDisabled("Bridge %s", Bridge::instance().version().c_str());
         ImGui::EndMenu();
     }

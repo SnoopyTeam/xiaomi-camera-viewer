@@ -118,7 +118,7 @@ inline void notify(App& app, const std::string& msg) {
     int count=MultiByteToWideChar(CP_UTF8,0,msg.data(),static_cast<int>(msg.size()),nullptr,0);
     if(count>0){wide.resize(count); MultiByteToWideChar(CP_UTF8,0,msg.data(),static_cast<int>(msg.size()),wide.data(),count);}
     wcsncpy_s(n.szInfo,wide.c_str(),_TRUNCATE);
-    wcsncpy_s(n.szInfoTitle,L"Xiaomi Camera Viewer",_TRUNCATE);
+    wcsncpy_s(n.szInfoTitle,L"Xiaomi Viewer Dual ES",_TRUNCATE);
     Shell_NotifyIconW(NIM_MODIFY,&n);
 }
 inline void diskTick(App& app,Clock::time_point now) {
