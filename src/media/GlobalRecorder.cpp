@@ -1,3 +1,4 @@
+#include "media/AutomationPolicy.h"
 #include "media/GlobalRecorder.h"
 
 #include <algorithm>
@@ -80,6 +81,7 @@ bool GlobalRecorder::start(const std::filesystem::path& directory,
         }
     }
     latestElapsedMs_ = 0;
+    segmentBaseMs_=0; segmentOrdinal_=1; segmentFirstPath_=path_;
 
     {
         std::scoped_lock lock(membershipMutex_);
@@ -299,7 +301,7 @@ void GlobalRecorder::run() {
             fail(error);
             return;
         }
-        if (!muxer_.open() && elapsedNow() >= kPreparationTimeoutMs) {
+        if (!muxer_.open() && elapsedNow()-segmentBaseMs_ >= kPreparationTimeoutMs) {
             fail(preparationTimeoutError());
             return;
         }
@@ -360,6 +362,29 @@ bool GlobalRecorder::process(Event event, std::string& error) {
     }
 
     case EventType::Video:
+        if(muxer_.open() && videos_.size()==1 && videos_.contains(event.id) &&
+           recording::rotateDue(recording::segmentLimitMs.load(),muxer_.durationMs(),event.keyframe) &&
+           event.width>0 && event.height>0 && !videoParameterSets(event.data.data(),event.data.size(),event.codec).empty()) {
+            muxer_.close();
+            // The producer clock remains monotonic; only the writer's file epoch advances.
+            const auto nextBase=std::max(segmentBaseMs_,event.elapsedMs);
+            startedUtc_+=std::chrono::milliseconds(nextBase-segmentBaseMs_);
+            segmentBaseMs_=nextBase;
+            auto& video=videos_.at(event.id);
+            video.prepared=false;video.segmentStarted=false;video.timeline.reset();
+            video.lastOutputMs=-1;video.preroll.clear();video.prerollBytes=0;
+            for(auto& [id,source]:sources_) {
+                source.muxTrack.reset();source.lastOutputMs=-1;
+                source.preroll.clear();source.prerollBytes=0;
+            }
+            path_=segmentFirstPath_.parent_path() /
+                (segmentFirstPath_.stem().native()+L" - part "+std::to_wstring(++segmentOrdinal_)+L".mkv");
+            const auto name=path_.filename().u8string();
+            std::scoped_lock lock(statusMutex_);
+            status_.path=std::string(name.begin(),name.end());
+            status_.state=State::Preparing;status_.prepared=0;
+            status_.bytes=0;status_.durationMs=0;
+        }
         return muxer_.open() ? writeVideo(event, error)
                              : prepareVideo(std::move(event), error);
     }
@@ -529,7 +554,7 @@ bool GlobalRecorder::writeVideo(const Event& event, std::string& error) {
         video.segmentStarted = true;
     }
 
-    const int64_t mappedPts = video.timeline.mapVideo(event.ptsMs, event.elapsedMs);
+    const int64_t mappedPts = video.timeline.mapVideo(event.ptsMs, std::max<int64_t>(0,event.elapsedMs-segmentBaseMs_));
     const int64_t outputPts = monotonicRecordingPts(mappedPts, video.lastOutputMs);
 
     if (!muxer_.writeVideo(video.muxTrack, event.data.data(), event.data.size(), outputPts,
@@ -557,7 +582,7 @@ bool GlobalRecorder::writeAudio(const Event& event, std::string& error) {
     if (owner == videos_.end() || !owner->second.segmentStarted) {
         return true;
     }
-    const auto mappedPts = owner->second.timeline.mapAudio(event.ptsMs, event.elapsedMs);
+    const auto mappedPts = owner->second.timeline.mapAudio(event.ptsMs, std::max<int64_t>(0,event.elapsedMs-segmentBaseMs_));
     if (!mappedPts) {
         return true;
     }

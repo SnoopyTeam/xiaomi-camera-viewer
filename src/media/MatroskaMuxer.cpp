@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <format>
 #include <utility>
+#include <windows.h>
 
 #include "app/Log.h"
 #include "media/AudioFormat.h"
@@ -182,6 +183,13 @@ bool MatroskaMuxer::open(const std::filesystem::path& path,
         return false;
     }
 
+    const HANDLE reserved=CreateFileW(path.c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(reserved==INVALID_HANDLE_VALUE) {
+        error="could not create a new recording (file already exists or storage unavailable)";
+        close();
+        return false;
+    }
+    CloseHandle(reserved);
     if (const int rc = avio_open(&format_->pb, target.c_str(), AVIO_FLAG_WRITE); rc < 0) {
         error = "could not create the file: " + avError(rc);
         close();

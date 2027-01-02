@@ -1,5 +1,7 @@
 #include "ui/Views.h"
+#include "ui/SnapshotUi.h"
 #include "ui/VideoZoom.h"
+#include "ui/NvrTimelineView.h"
 
 #include <imgui.h>
 #include <imgui_impl_dx11.h>
@@ -206,6 +208,47 @@ bool drawToolbar(App& app) {
             ImGui::TextColored(theme::kMuted, i18n::tr("Recorded time: %s"), localTime.c_str());
         }
 
+        if(app.nvrPlaybackKeepsLive()){
+            const auto& list=app.nvrPlaylist();
+            const auto next=list.next();
+            const auto previous=list.previous();
+            ImGui::TextColored(theme::kAccent,"%s",i18n::spanish?
+                "Directo y grabaciones en segundo plano":"Live streams and recording in background");
+            ImGui::Text("%s %zu / %zu",i18n::spanish?"Segmento":"Segment",list.current+1,list.clips.size());
+            ImGui::SameLine();
+            bool continuous=list.automatic;
+            if(ImGui::Checkbox(i18n::spanish?"Reproducción continua":"Continuous playback",&continuous))
+                app.setNvrAutomatic(continuous);
+            ImGui::SameLine();
+            ImGui::BeginDisabled(!previous);
+            if(ImGui::Button(i18n::spanish?"Anterior":"Previous"))app.requestNvrStep(-1);
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            ImGui::BeginDisabled(!next);
+            if(ImGui::Button(i18n::spanish?"Siguiente":"Next"))app.requestNvrStep(1);
+            ImGui::EndDisabled();
+            ImGui::SameLine();
+            if(ImGui::Button(i18n::spanish?"Línea temporal":"Timeline"))nvrTimelineUi::request();
+            if(next&&next->gapMs>0){
+                ImGui::TextColored(next->continuous()?theme::kMuted:theme::kPending,"%s %.1f s. %s",
+                    i18n::spanish?"Hueco antes del siguiente:":"Gap before next:",next->gapMs/1000.,
+                    next->continuous()?(i18n::spanish?"Transición automática permitida.":"Automatic transition allowed."):
+                        (i18n::spanish?"Pulsa Siguiente para saltarlo.":"Press Next to skip it."));
+            }else if(!next&&status.eof){
+                ImGui::TextDisabled("%s",i18n::spanish?
+                    "Fin de los segmentos indexados. Actualiza la línea temporal para ver los nuevos.":
+                    "End of indexed segments. Refresh the timeline for newer recordings.");
+            }
+        }
+
+        const int chosen = app.playbackSelected();
+        const bool available = status.open && !status.failed && chosen >= 0 &&
+            size_t(chosen) < player.videos().size() && !seeking.dragging;
+        if (ImGui::Button(i18n::spanish ? "Biblioteca local" : "Local library")) requestRecordingLibrary();
+        ImGui::SameLine();
+        snapshotUi::draw(app, {{available ? player.texture(size_t(chosen)) : nullptr,
+            available ? player.videos()[size_t(chosen)].title + " - playback" : "Playback"}});
+
         const std::string& openError = app.playbackError();
         const std::string& runtimeError = status.error;
         const std::string& error = openError.empty() ? runtimeError : openError;
@@ -304,6 +347,9 @@ void drawTile(App& app, size_t index, ImVec2 size, bool selected) {
 } // namespace
 
 void drawPlaybackView(App& app) {
+    app.tickNvrPlayback(playbackSeekState().dragging ||
+        ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopupId|ImGuiPopupFlags_AnyPopupLevel));
+    if(app.screen()!=Screen::Playback)return;
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12, 12));
     ImGui::BeginChild("##playback-root", ImVec2(0, 0), ImGuiChildFlags_None);
 

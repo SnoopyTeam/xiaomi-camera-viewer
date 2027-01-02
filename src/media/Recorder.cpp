@@ -50,11 +50,14 @@ bool Recorder::open(const std::filesystem::path& path,
 
 bool Recorder::writeVideo(const uint8_t* data, size_t size, int64_t ptsMs, bool keyframe,
                           std::string& error) {
+    return writeVideoAt(data,size,ptsMs,keyframe,std::chrono::steady_clock::now(),error);
+}
+bool Recorder::writeVideoAt(const uint8_t* data,size_t size,int64_t ptsMs,bool keyframe,
+                            std::chrono::steady_clock::time_point arrived,std::string& error) {
     if (!muxer_.open()) {
         return false;
     }
 
-    const auto arrived = std::chrono::steady_clock::now();
     if (!timingStarted_) {
         recordingStart_ = arrived;
         timingStarted_ = true;
@@ -76,6 +79,10 @@ bool Recorder::writeVideo(const uint8_t* data, size_t size, int64_t ptsMs, bool 
 
 bool Recorder::writeAudio(const uint8_t* data, size_t size, int64_t ptsMs,
                           std::string& error) {
+    return writeAudioAt(data,size,ptsMs,std::chrono::steady_clock::now(),error);
+}
+bool Recorder::writeAudioAt(const uint8_t* data,size_t size,int64_t ptsMs,
+                            std::chrono::steady_clock::time_point arrived,std::string& error) {
     if (!muxer_.open() || !hasAudio_) {
         return true; // a recording without an audio track, which is not a failure
     }
@@ -87,7 +94,7 @@ bool Recorder::writeAudio(const uint8_t* data, size_t size, int64_t ptsMs,
     }
 
     const auto sourcePts = timeline_.mapAudio(
-        ptsMs, recordingElapsedMs(recordingStart_, std::chrono::steady_clock::now()));
+        ptsMs, recordingElapsedMs(recordingStart_, arrived));
     if (!sourcePts) {
         return true;
     }

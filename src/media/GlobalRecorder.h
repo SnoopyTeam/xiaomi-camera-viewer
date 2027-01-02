@@ -159,6 +159,9 @@ private:
     std::unordered_map<std::string, VideoRuntime> videos_;
     std::unordered_map<std::string, SourceRuntime> sources_;
     int64_t latestElapsedMs_ = 0;
+    int64_t segmentBaseMs_ = 0;
+    unsigned segmentOrdinal_ = 1;
+    std::filesystem::path segmentFirstPath_;
     MatroskaMuxer muxer_;
 };
 

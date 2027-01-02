@@ -2,6 +2,7 @@
 #include "app/Tray.h"
 #include "media/LiveWake.h"
 #include "app/App.h"
+#include "app/RecordingAutomation.h"
 #include "app/SdLive.h"
 #include "app/ViewerMetrics.h"
 
@@ -36,6 +37,9 @@
 #include "bridge/Bridge.h"
 #include "ui/Locale.h"
 #include "ui/Views.h"
+#include "ui/NvrTimelineView.h"
+#include "ui/NvrStorageView.h"
+#include "ui/NvrRetentionView.h"
 #include "util/Encoding.h"
 #include "util/FileDialog.h"
 
@@ -1150,6 +1154,7 @@ int App::run(HINSTANCE instance, int showCommand) {
         // WM_SIZE messages can be coalesced or arrive during Present.
         // A stale minimize flag must never keep a visible window asleep.
         if (::IsIconic(window_)) {
+            pumpTasks();
             restorePending_ = true;
             recheckAt = 0;
             waitForWindow(250);
@@ -1262,6 +1267,7 @@ HRESULT App::frame(bool restoring) {
     applyPendingUiFont();
     i18n::chinese = config_.uiChinese;
     i18n::spanish = config_.uiSpanish;
+    startPendingNvrPlayback();
 
     // The live grid takes Tab and the arrow keys for itself: Tab picks the camera
     // and the arrows point it. ImGui's keyboard navigation wants the same keys for
@@ -1350,6 +1356,13 @@ HRESULT App::frame(bool restoring) {
         drawConfigurationDialog(*this);
     }
 
+    drawRecordingLibrary(*this);
+    nvrTimelineUi::draw(*this);
+    nvrStorageUi::draw(*this);
+    nvrRetentionUi::draw(*this);
+    automation::draw(*this);
+    motionEvents::draw(*this);
+
     ImGui::Render();
     if (restoring) XV_INFO("restore: drawing {} vertices", ImGui::GetDrawData()->TotalVtxCount);
 
@@ -1368,6 +1381,7 @@ HRESULT App::frame(bool restoring) {
 }
 
 void App::handleGlobalKeys() {
+    if (recordingLibraryOpen() || nvrTimelineUi::open() || nvrStorageUi::open() || nvrRetentionUi::open()) return; // popups handle Escape themselves
     // Neither of these is a key a text field consumes, so unlike the grid's
     // camera keys they need no guard against one having the keyboard: Ctrl+S in
     // the middle of typing a password is still a request to save.
@@ -1416,6 +1430,18 @@ void App::drawMenuBar() {
     }
 
     if (ImGui::BeginMenu(i18n::tr("File"))) {
+        if (ImGui::MenuItem(i18n::spanish ? "Biblioteca local" : "Local library")) {
+            requestRecordingLibrary();
+        }
+        if (ImGui::MenuItem(i18n::spanish ? "Almacenamiento NVR..." : "NVR storage...", nullptr, false, signedIn_)) {
+            nvrStorageUi::request();
+        }
+        if (ImGui::MenuItem(i18n::spanish ? "Retención NVR..." : "NVR retention...", nullptr, false, signedIn_)) {
+            nvrRetentionUi::request();
+        }
+        if (ImGui::MenuItem(i18n::spanish ? "Línea temporal (grabación continua)" : "Continuous recording timeline", nullptr, false, signedIn_)) {
+            nvrTimelineUi::request();
+        }
         if (ImGui::MenuItem(i18n::tr("Open recording..."), "Ctrl+O")) {
             openRecordingDialog();
         }
@@ -1447,14 +1473,14 @@ void App::drawMenuBar() {
             }
             if (ImGui::MenuItem(i18n::tr("Cameras"), nullptr, screen_ == Screen::Cameras)) {
                 leavePlayerScreens();
-                screen_ = Screen::Cameras;
+                requestCameraManagement(*this);
             }
             if (ImGui::MenuItem(i18n::tr("Settings"), nullptr, screen_ == Screen::Settings)) {
                 leavePlayerScreens();
                 screen_ = Screen::Settings;
             }
             if (ImGui::MenuItem(i18n::tr("Playback"), nullptr, screen_ == Screen::Playback,
-                                playback_.status().open || !playbackError_.empty())) {
+                                (playback_.status().open || !playbackError_.empty()) && screen_!=Screen::Playback)) {
                 leavePlayerScreens();
                 screen_ = Screen::Playback;
             }
@@ -1549,6 +1575,8 @@ void App::drawMenuBar() {
             }
             ImGui::SetItemTooltip(i18n::tr("Writes the camera's own stream to a Matroska file without "
                                   "re-encoding it, audio included."));
+            if (ImGui::MenuItem(automation::tr("Automatic recording and alerts...","Grabación automática y avisos..."))) automation::request(*this);
+            if (ImGui::MenuItem(motionEvents::tr("Motion detection and events...","Detección de movimiento y eventos..."))) motionEvents::request(*this);
             if (ImGui::MenuItem(i18n::tr("Open recordings folder"))) {
                 openRecordingsFolder();
             }
@@ -1557,7 +1585,7 @@ void App::drawMenuBar() {
 
             const bool audible = focused != nullptr && listening(*focused);
             if (ImGui::MenuItem(audible ? i18n::tr("Mute") : i18n::tr("Listen to selected camera"), "A", false,
-                                focused != nullptr)) {
+                                focused != nullptr && !nvrPlaybackKeepsLive())) {
                 toggleListening(*focused);
             }
             ImGui::SetItemTooltip(i18n::tr("Only one camera is audible at a time."));
@@ -1624,6 +1652,10 @@ void App::drawMenuBar() {
         if (!signedIn_) {
             ImGui::SetItemTooltip(i18n::tr("Sign in to select a camera from your Xiaomi account."));
         }
+        if (ImGui::MenuItem(i18n::spanish ? "Pruebas avanzadas de camaras..." : "Advanced camera tests...", nullptr, false, signedIn_)) {
+            leavePlayerScreens();
+            requestCameraTests(*this);
+        }
         ImGui::Separator();
         ImGui::BeginDisabled(programUpdate_.busy() &&
                              programUpdate_.status().state != ProgramUpdate::State::Available);
@@ -1656,6 +1688,8 @@ void App::drawMenuBar() {
         ImGui::PopStyleColor(2);
     }
 
+    automation::status(*this);
+    motionEvents::status(*this);
     // Everything from here to the caption buttons is empty bar, and dragging it
     // moves the window.
     const float dragFrom = ImGui::GetCursorPosX();
@@ -1757,6 +1791,10 @@ void App::checkForProgramUpdate() {
 }
 
 void App::pumpTasks() {
+    automation::tick(*this);
+    nvrRetentionUi::tick(*this,screen_!=Screen::Grid||cameraDiagnostics_.busy()||recordingLibraryOpen()||
+        nvrTimelineUi::open()||nvrStorageUi::open()||
+        (ImGui::GetCurrentContext()&&ImGui::IsPopupOpen(nullptr,ImGuiPopupFlags_AnyPopupId|ImGuiPopupFlags_AnyPopupLevel)));
     programUpdate_.poll();
     if (programUpdate_.status().state == ProgramUpdate::State::Ready) {
         if (cameraDiagnostics_.busy()) {
@@ -2275,6 +2313,7 @@ void App::stopStreams(bool preserveGlobalRecording) {
         }
         stream->texture.reset();
     }
+    motionEvents::flushCompletions(*this);
 }
 
 void App::restartStream(CameraStream& stream,
@@ -2327,6 +2366,7 @@ void App::stopRawVideoCapture(CameraStream& stream) {
 }
 
 void App::toggleRecording(CameraStream& stream) {
+    automation::manual(*this,stream);
     if (!stream.worker) {
         return;
     }
@@ -2525,6 +2565,20 @@ bool App::globalRecordingAvailable() const {
     });
 }
 
+std::filesystem::path App::globalRecordingFile(const CameraStream& stream) const {
+    const auto id=globalVideoId(stream.config);
+    const auto base=config_.recordingsDirectory();
+    if(globalRecorder_.participates(id)){
+        const auto st=globalRecorder_.status();
+        if(st.state==GlobalRecorder::State::Recording&&!st.path.empty())return base/std::filesystem::u8path(st.path);
+    }
+    for(const auto& entry:separateRecorders_)if(entry.recorder->participates(id)){
+        const auto st=entry.recorder->status();
+        if(st.state==GlobalRecorder::State::Recording&&!st.path.empty())
+            return base/std::filesystem::u8path(separateGroupName_)/std::filesystem::u8path(st.path);
+    }
+    return {};
+}
 bool App::globallyRecording(const CameraStream& stream) const {
     const auto id = globalVideoId(stream.config);
     return globalRecorder_.participates(id) ||
@@ -2565,6 +2619,7 @@ std::string App::globalVideoId(const CameraConfig& camera) {
 }
 
 void App::toggleListening(CameraStream& stream) {
+    if(nvrPlaybackKeepsLive())return;
     if (!stream.worker) return;
 
     if (stream.worker->listening()) {
@@ -2729,12 +2784,7 @@ bool App::applyConfigurationDialog() {
 }
 
 void App::openRecordingDialog() {
-    // Ctrl+O reaches here from the SD card screen too, and that screen holds a
-    // session open. Left running it would go on pulling video from a camera
-    // nothing is showing.
-    if (screen_ == Screen::SdCard) {
-        closeSdPlayback();
-    }
+    // Do not close the active player until a file is selected and approved.
 
     const auto directory = config_.recordingsDirectory();
     std::error_code ignored;
@@ -2751,17 +2801,114 @@ void App::openRecordingDialog() {
         return;
     }
 
+    openRecordingFile(*selected);
+}
+
+bool App::requestNvrPlayback(const std::filesystem::path& root,const std::vector<nvrTimeline::Clip>& clips,
+                             size_t index,int64_t offsetMs) {
+    if(!signedIn_||cameraDiagnostics_.busy()||index>=clips.size()||
+        recordingLibrary::absoluteRoot(root)!=recordingLibrary::absoluteRoot(config_.recordingsDirectory()))return false;
+    const auto& clip=clips[index];
+    if(clip.end<=clip.begin||offsetMs<0||offsetMs>=clip.end-clip.begin)return false;
+    nvrTimeline::Playlist list;
+    list.root=recordingLibrary::absoluteRoot(root);
+    list.account=config_.account.userId;
+    list.clips=clips;list.current=index;list.startOffsetMs=offsetMs;
+    pendingNvrPlaylist_=std::move(list);
+    return true;
+}
+
+bool App::openNvrSegment(const nvrTimeline::Playlist& list,size_t index,int64_t offsetMs,int preferredAudio) {
+    if(index>=list.clips.size()||!signedIn_||list.account!=config_.account.userId||
+        list.root!=recordingLibrary::absoluteRoot(config_.recordingsDirectory()))return false;
+    const auto& clip=list.clips[index];
+    const auto file=recordingLibrary::resolve(list.root,clip.relative);
+    bool writing=false;
+    for(const auto& stream:streams_)if(stream->worker){
+        const auto active=stream->worker->status().recordingFullPath;
+        if(!active.empty()&&_wcsicmp(recordingLibrary::absoluteRoot(active).c_str(),file.c_str())==0){writing=true;break;}
+    }
+    // Re-check the closed recording header. A stale index must not open a
+    // replaced, truncated or still-writing file, or follow a reparse point.
+    const auto info=recordingPreview::interval(list.root,clip.relative);
+    if(file.empty()||writing||info.startUtcMs!=clip.begin||info.durationMs!=clip.end-clip.begin||
+        offsetMs<0||offsetMs>=info.durationMs){
+        playbackError_=i18n::spanish?"El segmento ya no está disponible. Actualiza la línea temporal.":
+            "Segment no longer available. Refresh the timeline.";
+        return false;
+    }
+    std::string error;
+    if(!playback_.open(file,gpu_,audio_,error,preferredAudio,offsetMs)){
+        playbackError_=std::move(error);
+        return false;
+    }
+    playbackError_.clear();
+    return true;
+}
+
+void App::startPendingNvrPlayback() {
+    if(!pendingNvrPlaylist_)return;
+    auto list=std::move(*pendingNvrPlaylist_);pendingNvrPlaylist_.reset();
+    if(!list.active()||!signedIn_||cameraDiagnostics_.busy()||list.account!=config_.account.userId||
+        list.root!=recordingLibrary::absoluteRoot(config_.recordingsDirectory()))return;
+    // Run before building the frame: old playback textures are not referenced
+    // by any ImGui draw commands yet. Resume an old suspended player first.
+    if(screen_==Screen::Playback)closePlayback();
+    if(screen_==Screen::SdCard)closeSdPlayback();
+    muteAll();
+    for(auto& stream:streams_)if(stream->worker)stream->worker->talkButton(false,false);
+    audio_.reset();
+    nvrPlaylist_=std::move(list);
+    playbackSuspendedLive_=false;
+    playbackSelected_=0;playbackFocused_=false;playbackError_.clear();
+    screen_=Screen::Playback;
+    if(!openNvrSegment(nvrPlaylist_,nvrPlaylist_.current,nvrPlaylist_.startOffsetMs,-2))
+        nvrPlaylist_.automatic=false;
+    // No stopStreams(): live recording, schedules and the motion sampler keep
+    // their existing workers. Only the audible output is handed to playback.
+}
+
+void App::tickNvrPlayback(bool hold) {
+    if(!nvrPlaybackKeepsLive())return;
+    if(!signedIn_||nvrPlaylist_.account!=config_.account.userId||
+        nvrPlaylist_.root!=recordingLibrary::absoluteRoot(config_.recordingsDirectory())){
+        closePlayback();return;
+    }
+    if(hold)return;
+    const auto status=playback_.status();
+    std::optional<nvrTimeline::Step> step;
+    const int direction=nvrPlaylist_.requestedDirection;
+    nvrPlaylist_.requestedDirection=0;
+    if(direction>0)step=nvrPlaylist_.next();
+    else if(direction<0)step=nvrPlaylist_.previous();
+    else step=nvrPlaylist_.automaticStep(status.eof,status.failed,false);
+    if(!step)return;
+    if(openNvrSegment(nvrPlaylist_,step->index,step->offsetMs,status.selectedAudio)){
+        nvrPlaylist_.current=step->index;
+    }else{
+        // Never retry on every render frame. Leave a visible error and allow
+        // a manual retry or a fresh timeline scan.
+        nvrPlaylist_.automatic=false;
+    }
+}
+
+bool App::openRecordingFile(const std::filesystem::path& path) {
+    if (path.empty()) return false;
     bool recordingActive = globalRecordingActive();
     for (const auto& stream : streams_) {
         recordingActive = recordingActive || (stream->worker && stream->worker->recordingRequested());
     }
+    const bool es = i18n::spanish;
     if (recordingActive &&
         ::MessageBoxW(window_,
-                      L"Opening a recording stops the current recording and disconnects the live "
-                      L"streams. Continue?",
-                      L"Open recording", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
-        return;
+            es ? L"Abrir una grabacion detiene las grabaciones actuales y desconecta el directo. Continuar?"
+               : L"Opening a recording stops the current recording and disconnects the live streams. Continue?",
+            es ? L"Abrir grabacion" : L"Open recording", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) {
+        return false;
     }
+    nvrPlaylist_={};pendingNvrPlaylist_.reset();
+    if (screen_ == Screen::SdCard) closeSdPlayback();
+    std::string error;
 
     playback_.close();
     if (!playbackSuspendedLive_) {
@@ -2772,13 +2919,15 @@ void App::openRecordingDialog() {
     playbackFocused_ = false;
     playbackError_.clear();
 
-    if (!playback_.open(*selected, gpu_, audio_, error)) {
+    if (!playback_.open(path, gpu_, audio_, error)) {
         playbackError_ = std::move(error);
     }
     screen_ = Screen::Playback;
+    return true;
 }
 
 void App::closePlayback(bool resumeLive) {
+    nvrPlaylist_={};pendingNvrPlaylist_.reset();
     playback_.close();
     playbackError_.clear();
     playbackSelected_ = 0;

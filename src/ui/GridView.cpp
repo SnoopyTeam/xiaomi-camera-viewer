@@ -1,5 +1,6 @@
 #include "render/TileFootprint.h"
 #include "ui/Views.h"
+#include "ui/SnapshotUi.h"
 #include "ui/VideoZoom.h"
 #include "ui/ReceiveRate.h"
 
@@ -659,6 +660,22 @@ void drawToolbar(App& app) {
         if (ImGui::Button(i18n::tr("Camera settings"))) {
             app.setScreen(Screen::Settings);
         }
+        if (ImGui::Button(i18n::spanish ? "Biblioteca local" : "Local library")) requestRecordingLibrary();
+        ImGui::SameLine();
+        // Snapshot the displayed native frame; a panorama is two source lenses,
+        // so offer each separately instead of exporting a misleading crop.
+        CameraStream* selected = chosen >= 0 && size_t(chosen) < app.streams().size()
+            ? app.streams()[size_t(chosen)].get() : nullptr;
+        CameraStream* peer = selected && wide::supported(selected->config) && wide::settings(selected->config).enabled
+            ? cwPeer(app, selected->config) : nullptr;
+        if (peer) {
+            CameraStream* first = selected->config.channel == "1" ? peer : selected;
+            CameraStream* second = first == selected ? peer : selected;
+            snapshotUi::draw(app, {{snapshotUi::liveTexture(first), first->config.label(), "PNG L1"},
+                                   {snapshotUi::liveTexture(second), second->config.label(), "PNG L2"}}, true, selected == first ? 0 : 1);
+        } else {
+            snapshotUi::draw(app, {{snapshotUi::liveTexture(selected), selected ? selected->config.label() : "Camera"}}, true);
+        }
     }
     ImGui::EndChild();
     ImGui::PopStyleVar();
@@ -717,6 +734,7 @@ void drawGridView(App& app) {
         [&](auto& t){return t.contains(app.selected());})) app.setSelected(tiles.front().index);
     handleKeys(app,tiles,app.fullscreenTile()?int(tiles.size()):visible);
     const int selected=app.selected();
+    if (app.fullscreen()) snapshotUi::fullscreenShortcut(app, streams[selected].get());
     const ImVec2 available=ImGui::GetContentRegionAvail();
     static double focusSince=-1;
     static int lastFocus=-1;
@@ -730,6 +748,7 @@ void drawGridView(App& app) {
         }
         drawTile(app,selected,*streams[selected],available,true);
         ImGui::EndChild();
+        if (app.fullscreen()) snapshotUi::fullscreenNotice();
         ImGui::PopStyleVar();
         return;
     }
@@ -751,6 +770,7 @@ void drawGridView(App& app) {
     }
 
     ImGui::EndChild();
+    if (app.fullscreen()) snapshotUi::fullscreenNotice();
     ImGui::PopStyleVar();
 }
 

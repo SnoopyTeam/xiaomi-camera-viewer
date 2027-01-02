@@ -47,10 +47,15 @@ public:
     bool writeVideo(const uint8_t* data, size_t size, int64_t ptsMs, bool keyframe,
                     std::string& error);
 
+    bool writeVideoAt(const uint8_t* data,size_t size,int64_t ptsMs,bool keyframe,
+                      std::chrono::steady_clock::time_point arrived,std::string& error);
+
     // Appends one audio packet. Silently does nothing when the file has no
     // audio track, or before the first video frame has fixed the timeline the
     // two tracks share.
     bool writeAudio(const uint8_t* data, size_t size, int64_t ptsMs, std::string& error);
+    bool writeAudioAt(const uint8_t* data,size_t size,int64_t ptsMs,
+                      std::chrono::steady_clock::time_point arrived,std::string& error);
 
     [[nodiscard]] bool hasAudio() const { return hasAudio_; }
     [[nodiscard]] bool wroteAudio() const { return lastAudioPts_ >= 0; }

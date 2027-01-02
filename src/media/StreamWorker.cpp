@@ -1,3 +1,5 @@
+#include "media/AutomationPolicy.h"
+#include "media/ContinuousRecording.h"
 #include "media/LiveWake.h"
 #include "media/StreamWorker.h"
 #include "media/Voice.h"
@@ -205,6 +207,8 @@ void StreamWorker::run(D3D11Context* gpu, bool firstRelay) {
 }
 
 bool StreamWorker::session(D3D11Context& gpu, bool& preferRelay) {
+    motion_.reset();
+    preroll_.clear();bufferedEvent_=0;
     const bool automatic = camera_.connection == "auto";
     const bool tryRelay = automatic && preferRelay;
     // A forced relay retry is a one-shot decision. Subsequent failures can
@@ -409,7 +413,7 @@ bool StreamWorker::session(D3D11Context& gpu, bool& preferRelay) {
 
         if (meta.kind == XMB_KIND_AUDIO) {
             // No unsolicited remote audio is decoded, recorded or played.
-            if (!usingRelay || camera_.remoteAudio) serviceAudio(buffer.data(), meta);
+            if (!usingRelay || camera_.remoteAudio) {serviceAudio(buffer.data(), meta);bufferPacket(buffer.data(),meta);}
             continue;
         }
         if (meta.kind != XMB_KIND_VIDEO) {
@@ -515,9 +519,10 @@ bool StreamWorker::session(D3D11Context& gpu, bool& preferRelay) {
         // happens before the decode and is unaffected by it.
         serviceGlobalRecording(buffer.data(), meta);
         serviceRecording(buffer.data(), meta);
+        bufferPacket(buffer.data(),meta);
 
         decoder.decode(buffer.data(), meta.size, meta.pts_ms,
-                       [this](const AVFrame* frame) { onDecodedFrame(frame); });
+                       [this,&gpu](const AVFrame* frame) { motion_.sample(gpu,frame); onDecodedFrame(frame); });
 
         {
             const auto decoded = decoder.framesDecoded();
@@ -655,6 +660,7 @@ StreamWorker::Status StreamWorker::status() const {
 }
 
 void StreamWorker::holdPtz(const std::string& direction) {
+    if(!direction.empty())motion_.suppressPtz();
     if (status().protocol == "cs2-relay") return;
     {
         std::scoped_lock lock(ptzMutex_);
@@ -669,6 +675,7 @@ void StreamWorker::holdPtz(const std::string& direction) {
 }
 
 void StreamWorker::requestRemotePtzStep(const std::string& direction) {
+    motion_.suppressPtz();
     const auto current = status();
     if (!supportsRemotePtz(camera_) || current.protocol != "cs2-relay" ||
         current.state != StreamState::Streaming ||
@@ -752,9 +759,13 @@ void StreamWorker::ptzLoop() {
 }
 
 void StreamWorker::startRecording(std::filesystem::path directory) {
+    startEventRecording(std::move(directory),0);
+}
+void StreamWorker::startEventRecording(std::filesystem::path directory,uint64_t event) {
     {
         std::scoped_lock lock(recordMutex_);
         recordDirectory_ = std::move(directory);
+        requestedEvent_=event;requestedContinuousMinutes_=0;
     }
     {
         std::scoped_lock lock(statusMutex_);
@@ -763,6 +774,15 @@ void StreamWorker::startRecording(std::filesystem::path directory) {
     recordRequested_.store(true, std::memory_order_release);
 }
 
+void StreamWorker::startContinuousRecording(std::filesystem::path directory,int segmentMinutes){
+    {
+        std::scoped_lock lock(recordMutex_);
+        recordDirectory_=std::move(directory);requestedEvent_=0;
+        requestedContinuousMinutes_=nvr::minutes(segmentMinutes);
+    }
+    {std::scoped_lock lock(statusMutex_);status_.recordingError.clear();}
+    recordRequested_.store(true,std::memory_order_release);
+}
 void StreamWorker::stopRecording() {
     // The reader thread owns the file and closes it when it next looks, which is
     // on the next frame. Doing it here would mean two threads in one muxer.
@@ -867,69 +887,85 @@ void StreamWorker::mute() {
     listen(nullptr);
 }
 
+void StreamWorker::bufferPacket(const uint8_t* data,const XmbFrame& meta) {
+    const int seconds=prerollSeconds_.load();
+    if(seconds<=0){if(preroll_.bytes())preroll_.clear();return;}
+    const bool video=meta.kind==XMB_KIND_VIDEO;
+    int width=0,height=0;
+    if(video){std::scoped_lock lock(statusMutex_);width=status_.width;height=status_.height;}
+    preroll_.push(data,meta.size,video,video&&meta.keyframe!=0,meta.codec,meta.sample_rate,
+                  width,height,meta.pts_ms,eventRecording::Clock::now(),seconds);
+}
 void StreamWorker::serviceRecording(const uint8_t* data, const XmbFrame& meta) {
     if (!recordRequested_.load(std::memory_order_acquire)) {
         finishRecording();
         return;
     }
-
+    uint64_t event=0;int continuousMinutes=0;
+    std::filesystem::path directory;
+    {
+        std::scoped_lock lock(recordMutex_);
+        event=requestedEvent_;directory=recordDirectory_;continuousMinutes=requestedContinuousMinutes_;
+    }
+    if(recorder_.recording()&&(activeEvent_!=event||activeContinuousMinutes_!=continuousMinutes)){finishRecording();}
+    const auto stampNow=std::chrono::system_clock::now();
+    if(continuousMinutes&&(!recorder_.recording()||meta.keyframe))
+        directory=nvr::hourDirectory(directory,stampNow);
+    // Rotation only at a keyframe with codec parameter sets, no overlap.
+    const int64_t limit=continuousMinutes?int64_t(continuousMinutes)*60000:recording::segmentLimitMs.load();
+    if(recorder_.recording()&&meta.keyframe&&
+        (recording::rotateDue(limit,recorder_.durationMs(),true)||
+         (continuousMinutes&&recorder_.path().parent_path()!=directory))&&
+        !videoParameterSets(data,meta.size,meta.codec).empty())finishRecording();
     if (!recorder_.recording()) {
-        // A file has to start on a keyframe, so a request made mid-GOP waits for
-        // the next one. That is a second or two on these cameras.
-        if (meta.keyframe == 0) {
-            return;
-        }
-
-        int width = 0;
-        int height = 0;
-        {
-            std::scoped_lock lock(statusMutex_);
-            width = status_.width;
-            height = status_.height;
-        }
-
-        std::filesystem::path directory;
-        {
-            std::scoped_lock lock(recordMutex_);
-            directory = recordDirectory_;
-        }
-
-        // Whatever this session has been carrying. A camera that has sent no
-        // audio by now gets a file with no audio track, which is the honest
-        // description of what there is to record.
+        int width=0,height=0;
+        {std::scoped_lock lock(statusMutex_);width=status_.width;height=status_.height;}
         const bool relay=status().protocol=="cs2-relay";
-        const AudioTrack audio=relay && !camera_.remoteAudio ? AudioTrack{} :
-            AudioTrack{audioCodec_.load(std::memory_order_acquire),
-                       audioRate_.load(std::memory_order_acquire),1};
-        // An audio-enabled remote request waits for the format, not a silent
-        // file with a missing track.
-        if(relay && camera_.remoteAudio && !audio.valid()) return;
-
-        const auto recordingStartUtc = std::chrono::system_clock::now();
+        const AudioTrack audio=relay&&!camera_.remoteAudio?AudioTrack{}:
+            AudioTrack{audioCodec_.load(std::memory_order_acquire),audioRate_.load(std::memory_order_acquire),1};
+        if(relay&&camera_.remoteAudio&&!audio.valid())return;
+        const auto arrived=eventRecording::Clock::now();
+        if(event&&bufferedEvent_!=event)preroll_.trim(arrived,prerollSeconds_.load());
+        const auto& packets=preroll_.packets();
+        const bool buffered=event&&bufferedEvent_!=event&&!packets.empty()&&
+            packets.front().video&&packets.front().opening&&packets.front().codec==meta.codec&&
+            packets.front().width==width&&packets.front().height==height;
+        if(!buffered&&(meta.keyframe==0||width<=0||height<=0||
+            videoParameterSets(data,meta.size,meta.codec).empty()))return;
+        auto stamp=stampNow;
+        if(buffered)stamp-=std::chrono::duration_cast<std::chrono::system_clock::duration>(arrived-packets.front().arrived);
+        std::string name=recordingFileName(stamp);
+        if(event)name="event-"+std::to_string(event)+"-"+name;
+        if(continuousMinutes)name="continuous-"+name;
+        const auto file=directory/std::filesystem::u8path(name);
+        const auto* opening=buffered?packets.front().data.data():data;
+        const auto openingSize=buffered?packets.front().data.size():meta.size;
         std::string error;
-        if (!recorder_.open(directory / recordingFileName(recordingStartUtc), recordingStartUtc,
-                            meta.codec, width, height, data, meta.size, audio, error)) {
-            // Whatever went wrong would go wrong again on the next keyframe, so
-            // the request is dropped rather than retried into a loop of errors.
-            XV_ERROR("{}: cannot record: {}", camera_.label(), error);
-            recordRequested_.store(false, std::memory_order_release);
-            std::scoped_lock lock(statusMutex_);
-            status_.recordingError = error;
-            return;
+        if(!recorder_.open(file,stamp,meta.codec,width,height,opening,openingSize,audio,error)){
+            XV_ERROR("{}: cannot record: {}",camera_.label(),error);
+            recordRequested_.store(false,std::memory_order_release);
+            std::scoped_lock lock(statusMutex_);status_.recordingError=error;return;
         }
-        if(relay) XV_INFO("CS2 recording started: model={} lens={} audio={}",camera_.model,
+        activeEvent_=event;activeContinuousMinutes_=continuousMinutes;if(event)bufferedEvent_=event;
+        if(buffered){
+            for(const auto& packet:packets){
+                bool ok=true;
+                if(packet.video)ok=recorder_.writeVideoAt(packet.data.data(),packet.data.size(),packet.pts,
+                                                        packet.keyframe,packet.arrived,error);
+                else if(audio.valid()&&packet.codec==audio.codec&&packet.rate==audio.sampleRate)
+                    ok=recorder_.writeAudioAt(packet.data.data(),packet.data.size(),packet.pts,packet.arrived,error);
+                if(!ok){abandonRecording(error);return;}
+            }
+        }
+        if(relay)XV_INFO("CS2 recording started: model={} lens={} audio={}",camera_.model,
             camera_.channel.empty()?"0":camera_.channel,recorder_.hasAudio()?audio::codecName(audio.codec):"off");
     }
-
     std::string error;
-    if (!recorder_.writeVideo(data, meta.size, meta.pts_ms, meta.keyframe != 0, error)) {
-        abandonRecording(error);
-        return;
+    if (!recorder_.writeVideo(data,meta.size,meta.pts_ms,meta.keyframe!=0,error)) {
+        abandonRecording(error);return;
     }
-
     publishRecordingStatus();
 }
-
 void StreamWorker::serviceGlobalRecording(const uint8_t* data, const XmbFrame& meta) {
     int width = 0;
     int height = 0;
@@ -978,7 +1014,10 @@ void StreamWorker::finishRecording() {
 
     if(status().protocol=="cs2-relay") XV_INFO("CS2 recording ended: model={} lens={} audio_track={} audio_written={}",
         camera_.model,camera_.channel.empty()?"0":camera_.channel,recorder_.hasAudio(),recorder_.wroteAudio());
+    const auto duration=recorder_.durationMs();
     recorder_.close();
+    if(activeEvent_&&duration>0)eventRecording::report({account_.userId,activeEvent_,path,duration});
+    activeEvent_=0;activeContinuousMinutes_=0;
     XV_INFO("{}: recorded {:.1f} s, {:.1f} MB", camera_.label(), seconds, megabytes);
 
     publishRecordingStatus();
@@ -988,6 +1027,7 @@ void StreamWorker::publishRecordingStatus() {
     std::scoped_lock lock(statusMutex_);
     status_.recording = recorder_.recording();
     status_.recordingPath = recorder_.recording() ? recorder_.path().filename().string() : "";
+    status_.recordingFullPath=recorder_.recording()?recorder_.path():std::filesystem::path{};
     status_.recordedBytes = recorder_.bytesWritten();
     status_.recordedMs = recorder_.durationMs();
 }
@@ -1029,7 +1069,8 @@ std::string StreamWorker::recordingFileName(
         }
     }
 
-    return std::format("{} {}.mkv", name, stamp);
+    static std::atomic<uint64_t> serial{0};
+    return std::format("{} {} - {}-{}.mkv", name, stamp, GetCurrentProcessId(), ++serial);
 }
 
 void StreamWorker::talkButton(bool pressed, bool held) {

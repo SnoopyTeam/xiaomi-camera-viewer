@@ -61,7 +61,7 @@ public:
     RecordingPlayer& operator=(const RecordingPlayer&) = delete;
 
     bool open(const std::filesystem::path& path, D3D11Context& gpu, AudioPlayer& audio,
-              std::string& error);
+              std::string& error, int preferredAudio = -2, int64_t initialPositionMs = 0);
     void close();
 
     void play();

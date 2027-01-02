@@ -1,8 +1,8 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(XiaomiViewer
-    VERSION 0.7.29
-    DESCRIPTION "Xiaomi Viewer Dual ES R17"
+    VERSION 0.7.43
+    DESCRIPTION "Xiaomi Viewer Dual ES R60"
     LANGUAGES CXX RC)
 
 if(NOT WIN32)
@@ -106,7 +106,8 @@ target_link_libraries(ffmpeg INTERFACE
     "${FFMPEG_DIR}/lib/avcodec.lib"
     "${FFMPEG_DIR}/lib/avformat.lib"  # the Matroska muxer, for recording
     "${FFMPEG_DIR}/lib/avutil.lib"
-    "${FFMPEG_DIR}/lib/swresample.lib")
+    "${FFMPEG_DIR}/lib/swresample.lib"
+    "${FFMPEG_DIR}/lib/swscale.lib")
 
 # --- nlohmann/json ----------------------------------------------------------
 add_library(nlohmann_json INTERFACE)
@@ -170,9 +171,14 @@ add_executable(XiaomiViewer WIN32
     src/media/Recorder.cpp
     src/media/SdPlayer.cpp
     src/media/StreamWorker.cpp
+    src/media/MotionSampler.cpp
     src/media/VideoDecoder.cpp
     src/render/D3D11Context.cpp
     src/render/VideoFrameTexture.cpp
+    src/render/Snapshot.cpp
+    src/media/RecordingLibrary.cpp
+    src/media/RecordingPreview.cpp
+    src/ui/RecordingLibraryView.cpp
     src/ui/CamerasView.cpp
     src/ui/ConfigurationDialog.cpp
     src/ui/DiagnosticsView.cpp
@@ -287,7 +293,7 @@ set(STAGE_COMMANDS
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/docs/camera-diagnostics.md" "$<TARGET_FILE_DIR:XiaomiViewer>")
 
-foreach(dll avcodec-63 avformat-63 avutil-61 swresample-7)
+foreach(dll avcodec-63 avformat-63 avutil-61 swresample-7 swscale-10)
     list(APPEND STAGE_COMMANDS
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 "${FFMPEG_DIR}/bin/${dll}.dll" "$<TARGET_FILE_DIR:XiaomiViewer>")
@@ -384,7 +390,7 @@ if(BUILD_TESTING)
     if(MSVC)
         target_compile_options(raw_video_capture_tests PRIVATE /W4 /permissive- /EHsc /utf-8)
     endif()
-    foreach(dll avcodec-63 avformat-63 avutil-61 swresample-7)
+    foreach(dll avcodec-63 avformat-63 avutil-61 swresample-7 swscale-10)
         add_custom_command(TARGET raw_video_capture_tests POST_BUILD
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 "${FFMPEG_DIR}/bin/${dll}.dll" "$<TARGET_FILE_DIR:raw_video_capture_tests>")
@@ -470,6 +476,36 @@ if(BUILD_TESTING)
         target_compile_options(process_metrics_tests PRIVATE /utf-8 /EHsc)
     endif()
     add_test(NAME process_metrics COMMAND process_metrics_tests)
+    add_executable(snapshot_tests tests/SnapshotTests.cpp src/render/Snapshot.cpp)
+    target_include_directories(snapshot_tests PRIVATE src include)
+    target_compile_definitions(snapshot_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_link_libraries(snapshot_tests PRIVATE d3d11 windowscodecs ole32 uuid)
+    if(MSVC)
+        target_compile_options(snapshot_tests PRIVATE /utf-8 /EHsc)
+    endif()
+    add_test(NAME snapshot COMMAND snapshot_tests "${CMAKE_CURRENT_BINARY_DIR}/snapshot-synthetic")
+
+    add_executable(recording_library_tests tests/RecordingLibraryTests.cpp src/media/RecordingLibrary.cpp)
+    target_include_directories(recording_library_tests PRIVATE src include)
+    target_compile_definitions(recording_library_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+    if(MSVC)
+        target_compile_options(recording_library_tests PRIVATE /utf-8 /EHsc)
+    endif()
+    add_test(NAME recording_library COMMAND recording_library_tests "${CMAKE_CURRENT_BINARY_DIR}/library-synthetic")
+
+    add_executable(recording_preview_tests tests/RecordingPreviewTests.cpp
+        src/media/RecordingPreview.cpp src/media/RecordingLibrary.cpp src/render/Snapshot.cpp)
+    target_include_directories(recording_preview_tests PRIVATE src include)
+    target_compile_definitions(recording_preview_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_link_libraries(recording_preview_tests PRIVATE ffmpeg d3d11 windowscodecs ole32 uuid)
+    if(MSVC)
+        target_compile_options(recording_preview_tests PRIVATE /utf-8 /EHsc)
+    endif()
+    foreach(dll avcodec-63 avformat-63 avutil-61 swresample-7 swscale-10)
+        add_custom_command(TARGET recording_preview_tests POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${FFMPEG_DIR}/bin/${dll}.dll" "$<TARGET_FILE_DIR:recording_preview_tests>")
+    endforeach()
+    add_test(NAME recording_preview COMMAND recording_preview_tests "${CMAKE_CURRENT_BINARY_DIR}/preview-synthetic")
 
 endif()
-

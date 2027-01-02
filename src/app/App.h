@@ -22,6 +22,7 @@
 #include "media/GlobalRecorder.h"
 #include "media/RawVideoAnalysis.h"
 #include "media/RecordingPlayer.h"
+#include "media/NvrPlaylist.h"
 #include "media/SdPlayer.h"
 #include "media/StreamWorker.h"
 #include "render/D3D11Context.h"
@@ -230,6 +231,7 @@ public:
     [[nodiscard]] bool globalRecordingActive() const;
     [[nodiscard]] bool globalRecordingAvailable() const;
     [[nodiscard]] bool globallyRecording(const CameraStream& stream) const;
+    [[nodiscard]] std::filesystem::path globalRecordingFile(const CameraStream& stream) const;
     void openRecordingsFolder() const;
     void openConfigurationDialog();
     bool applyConfigurationDialog();
@@ -251,7 +253,15 @@ public:
     void toggleSdListening();
 
     void openRecordingDialog();
+    bool openRecordingFile(const std::filesystem::path& path);
     void closePlayback(bool resumeLive = true);
+    bool requestNvrPlayback(const std::filesystem::path& root,const std::vector<nvrTimeline::Clip>& clips,
+                            size_t index,int64_t offsetMs);
+    void tickNvrPlayback(bool hold);
+    void requestNvrStep(int direction) { nvrPlaylist_.requestedDirection=direction; }
+    void setNvrAutomatic(bool value) { nvrPlaylist_.automatic=value; }
+    [[nodiscard]] const nvrTimeline::Playlist& nvrPlaylist() const {return nvrPlaylist_;}
+    [[nodiscard]] bool nvrPlaybackKeepsLive() const {return screen_==Screen::Playback&&nvrPlaylist_.active();}
     RecordingPlayer& playback() { return playback_; }
     [[nodiscard]] const std::string& playbackError() const { return playbackError_; }
     int playbackSelected() const { return playbackSelected_; }
@@ -432,6 +442,10 @@ private:
     int playbackSelected_ = 0;
     bool playbackFocused_ = false;
     bool playbackSuspendedLive_ = false;
+    nvrTimeline::Playlist nvrPlaylist_;
+    std::optional<nvrTimeline::Playlist> pendingNvrPlaylist_;
+    void startPendingNvrPlayback();
+    bool openNvrSegment(const nvrTimeline::Playlist& list,size_t index,int64_t offsetMs,int preferredAudio);
     void switchSdLive(const std::string& cardDid);
     std::string playbackError_;
     // The help page the menu asked for, or null to leave the window where it was.

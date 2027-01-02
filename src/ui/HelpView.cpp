@@ -134,7 +134,7 @@ void drawControls() {
         bindings("##gridkeys", keys);
         ImGui::SeparatorText("Reproducción y ventana");
         bullet("Espacio pausa y reanuda. En un MKV, las flechas avanzan o retroceden cinco segundos. En la SD cambian de clip.");
-        bullet("Ctrl+O abre una grabación. Ctrl+S guarda los ajustes. F11 alterna la pantalla completa y F1 abre o cierra la ayuda.");
+        bullet("Ctrl+O abre una grabación. Ctrl+S guarda los ajustes. F11 alterna la pantalla completa, F12 guarda un PNG y F1 abre o cierra la ayuda.");
         return;
     }
     if (i18n::chinese) {
@@ -157,6 +157,7 @@ void drawControls() {
         Binding{"C", "Show or hide the selected camera's on-screen controls"},
         Binding{"Esc", "Leave the single-camera view"},
         Binding{"R", "Start or stop recording the selected camera"},
+        Binding{"F12", "Save a PNG of the selected camera or playback track"},
         Binding{"Shift+R", "Start or stop one multi-track recording of all currently live views"},
         Binding{"A", "Listen to the selected camera, or mute it"},
     };
@@ -388,7 +389,7 @@ void drawCameras() {
     paragraph("Quality is per camera. High picks the profile that means the full resolution on "
               "that model, which is not the same number on every model. If a camera gives no "
               "picture, or a small one, on High, pick a numbered profile under Override instead.");
-    paragraph("Test numbered profiles in the Quality menu to compare profiles 0 through 5 one at "
+    paragraph("Open Help > Advanced camera tests; then Test numbered profiles in the Quality menu to compare profiles 0 through 5 one at "
               "a time. Each test restarts only that camera's stream and reports decoded size, "
               "codec and negotiated transport. Close and restore returns to the original quality; "
               "Use saves a measured profile.");
@@ -560,7 +561,7 @@ void drawAbout() {
     if (i18n::spanish) {
         ImGui::SeparatorText("Xiaomi Camera Viewer");
         ImGui::Text("Versión %s (%s)", XV_VERSION, XV_ARCHITECTURE);
-        ImGui::TextWrapped("R35 · Voz remota experimental · Base %s", XV_GIT_COMMIT);
+        ImGui::TextWrapped("R51 - Galeria PNG y gestion de camaras - Base %s", XV_GIT_COMMIT);
         ImGui::TextLinkOpenURL("Proyecto en GitHub", "https://github.com/lubos-hnanicek/xiaomi-camera-viewer");
         bullet("Ctrl + Mayús + F5 vuelve a dibujar la ventana sin reconectar las cámaras.");
         ImGui::SeparatorText("Privacidad");

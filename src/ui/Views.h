@@ -12,6 +12,9 @@ void drawLoginView(App& app);
 
 // Device discovery: what the account can see, and what is already on the grid.
 void drawCamerasView(App& app);
+void requestCameraManagement(App& app);
+void requestCameraTests(App& app);
+bool cameraTestsOpen();
 void closeCloudPreview(bool wait=false);
 void maintainCloudPreview(App&);
 bool drawCloudTile(App&,CameraStream&,bool,float,float);
@@ -32,6 +35,11 @@ void drawSettingsView(App& app);
 
 // Local multi-track recording playback.
 void drawPlaybackView(App& app);
+void requestRecordingLibrary();
+bool recordingLibraryOpen();
+bool recordingGalleryOpen();
+bool recordingGalleryReady();
+void drawRecordingLibrary(App& app);
 
 // Playback of what a camera holds on its own SD card.
 void drawSdCardView(App& app);

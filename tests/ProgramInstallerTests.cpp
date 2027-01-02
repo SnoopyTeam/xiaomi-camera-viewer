@@ -62,7 +62,21 @@ void prepareStage(const fs::path& stage) {
 
 } // namespace
 
-int wmain() {
+int wmain(int argc, wchar_t** argv) {
+    // Integration mode: run on a caller-created disposable application fixture.
+    // Do not launch the viewer or touch its user configuration.
+    if (argc == 3) {
+        const fs::path work(argv[1]);
+        const fs::path target(argv[2]);
+        const auto error = xv::program_installer::install(options(work, target));
+        if (!error.empty()) {
+            std::cerr << error << '\n';
+            return 1;
+        }
+        std::cout << "Actual staged application update installed without restarting.\n";
+        return 0;
+    }
+    if (argc != 1) return 2;
     const fs::path root = tempDirectory();
     try {
         fs::create_directories(root);

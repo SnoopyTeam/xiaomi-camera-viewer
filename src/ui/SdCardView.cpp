@@ -1,4 +1,5 @@
 #include "ui/Views.h"
+#include "ui/SnapshotUi.h"
 #include "ui/VideoZoom.h"
 #include "media/SdIndex.h"
 
@@ -398,6 +399,17 @@ void drawToolbar(App& app) {
                 ImGui::EndDisabled();
                 if (!status.lensProbeMessage.empty()) ImGui::TextDisabled("%s", status.lensProbeMessage.c_str());
             }
+        }
+        const bool playingClip = (status.state == SdState::Playing || status.state == SdState::Paused)
+            && status.position > 0;
+        const bool secondary = player.camera().channel == "1";
+        const auto mainName = player.camera().label() + " - microSD";
+        if (player.paired()) {
+            snapshotUi::draw(app, {{playingClip ? &app.sdTexture() : nullptr, mainName, secondary ? "PNG L2" : "PNG L1"},
+                {playingClip ? &player.otherTexture() : nullptr,
+                 mainName + (secondary ? " - L1" : " - L2"), secondary ? "PNG L1" : "PNG L2"}});
+        } else {
+            snapshotUi::draw(app, {{playingClip ? &app.sdTexture() : nullptr, mainName}});
         }
         if (!status.saveMessage.empty()) {
             ImGui::TextColored(status.saveFailed ? theme::kFailed : theme::kAccent,

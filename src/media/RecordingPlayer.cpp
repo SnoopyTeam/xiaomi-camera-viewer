@@ -65,7 +65,7 @@ RecordingPlayer::~RecordingPlayer() {
 }
 
 bool RecordingPlayer::open(const std::filesystem::path& path, D3D11Context& gpu,
-                           AudioPlayer& audio, std::string& error) {
+                           AudioPlayer& audio, std::string& error, int preferredAudio, int64_t initialPositionMs) {
     close();
 
     AVFormatContext* opened = nullptr;
@@ -157,12 +157,13 @@ bool RecordingPlayer::open(const std::filesystem::path& path, D3D11Context& gpu,
         stopping_ = false;
         playing_ = true;
         eof_ = false;
-        basePositionMs_ = 0;
+        basePositionMs_ = clampPlaybackPosition(initialPositionMs,durationMs_);
         baseTime_ = std::chrono::steady_clock::now();
-        seekRequest_.reset();
-        requestedAudioOption_ = defaultAudio;
+        seekRequest_ = basePositionMs_>0?std::optional<int64_t>{basePositionMs_}:std::nullopt;
+        requestedAudioOption_ = preferredAudio == -2 ? defaultAudio :
+            (preferredAudio >= 0 && size_t(preferredAudio)<audioInfo_.size()?preferredAudio:-1);
         appliedAudioOption_.store(-2, std::memory_order_release);
-        prerolling_ = false;
+        prerolling_ = seekRequest_.has_value();
         workerAlive_ = true;
         error_.clear();
     }

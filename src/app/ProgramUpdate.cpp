@@ -166,28 +166,8 @@ bool ProgramUpdate::install() {
         ::CloseHandle(process.hThread);
         ::CloseHandle(process.hProcess);
     } else {
-        SHELLEXECUTEINFOW execute{};
-        execute.cbSize = sizeof(execute);
-        execute.fMask = SEE_MASK_NOCLOSEPROCESS;
-        execute.lpVerb = L"runas";
-        execute.lpFile = updater.c_str();
-        execute.lpParameters = parameters.c_str();
-        execute.lpDirectory = stage.c_str();
-        execute.nShow = SW_SHOWNORMAL;
-        if (!::ShellExecuteExW(&execute) || execute.hProcess == nullptr) {
-            const DWORD launchError = ::GetLastError();
-            if (execute.hProcess != nullptr) {
-                ::CloseHandle(execute.hProcess);
-            }
-            if (launchError == ERROR_CANCELLED) {
-                fail("Administrator approval was cancelled. No application files were changed.");
-            } else {
-                fail(std::format("Could not launch the elevated updater (Windows error {}).",
-                                 launchError));
-            }
-            return false;
-        }
-        ::CloseHandle(execute.hProcess);
+        fail("The Dual ES updater requires a writable user installation folder. No update was installed.");
+        return false;
     }
     if (!signal(L"apply.request")) {
         return false;

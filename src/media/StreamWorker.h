@@ -17,6 +17,8 @@
 #include "media/GlobalRecorder.h"
 #include "media/RawVideoCapture.h"
 #include "media/Recorder.h"
+#include "media/MotionSampler.h"
+#include "media/EventPreroll.h"
 #include "media/VideoDecoder.h"
 #include "render/VideoFrameTexture.h"
 
@@ -82,6 +84,7 @@ public:
         // which one, how much has gone into it, and how much footage that is.
         bool recording = false;
         std::string recordingPath;
+        std::filesystem::path recordingFullPath;
         std::string recordingError;
         uint64_t recordedBytes = 0;
         int64_t recordedMs = 0;
@@ -135,12 +138,17 @@ public:
     // the file is named when it does. The wish outlives a dropped session, which
     // means a reconnect continues into a new file rather than quietly stopping.
     void startRecording(std::filesystem::path directory);
+    void startEventRecording(std::filesystem::path directory,uint64_t event);
+    void startContinuousRecording(std::filesystem::path directory,int segmentMinutes);
+    void configurePreroll(int seconds){prerollSeconds_.store(std::clamp(seconds,0,eventRecording::maxSeconds));}
     void stopRecording();
     [[nodiscard]] bool recordingRequested() const {
         return recordRequested_.load(std::memory_order_acquire);
     }
 
     void stopRawVideoCapture();
+    void configureMotion(bool enabled,int sensitivity,uint64_t zones) { motion_.configure(enabled,sensitivity,zones); }
+    motion::Observation motionObservation() const { return motion_.observation(); }
 
     // Attaches this logical live view to an app-level multi-track recording.
     // The recorder outlives every worker; detach only stops future submissions.
@@ -186,6 +194,7 @@ private:
     // Ends a recording that cannot be continued, and says why on the tile.
     void abandonRecording(const std::string& error);
     void finishRecording();
+    void bufferPacket(const uint8_t* data,const XmbFrame& meta);
     void publishRecordingStatus();
     void publishRawCaptureStatus(RawCaptureState state, const std::string& message,
                                  const std::string& codec, uint64_t accessUnits,
@@ -247,7 +256,13 @@ private:
     std::atomic<bool> recordRequested_{false};
     std::mutex recordMutex_;
     std::filesystem::path recordDirectory_;
+    uint64_t requestedEvent_=0,activeEvent_=0;
+    int requestedContinuousMinutes_=0,activeContinuousMinutes_=0;
+    uint64_t bufferedEvent_=0;
+    std::atomic<int> prerollSeconds_{0};
+    eventRecording::Preroll preroll_;
     Recorder recorder_;
+    motion::Sampler motion_;
     std::optional<std::filesystem::path> rawCapturePath_;
     std::chrono::steady_clock::time_point rawCaptureDeadline_{};
     std::atomic<bool> rawCaptureStopRequested_{false};

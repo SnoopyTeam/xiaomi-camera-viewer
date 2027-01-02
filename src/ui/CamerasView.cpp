@@ -19,6 +19,8 @@
 
 namespace xv {
 namespace {
+// Session-only tools, deliberately separate from ordinary camera management.
+bool cameraTestsMode=false;
 
 // The cloud reports 0.0.0.0 for a camera it has no address for, which is not an
 // address anyone can dial. The bridge finds those by MAC instead, so this only
@@ -500,7 +502,7 @@ void drawQualityProfileTestPopup(App& app, CameraStream& stream) {
     }
 }
 
-void drawConfiguredCameras(App& app) {
+void drawConfiguredCameras(App& app, bool advanced) {
     ImGui::SeparatorText(i18n::tr("On the grid"));
 
     auto& streams = app.streams();
@@ -605,6 +607,7 @@ void drawConfiguredCameras(App& app) {
                 }
             }
 
+            if (advanced) {
             ImGui::Separator();
             const bool canTestProfiles =
                 !qualityProfileTestOpen && stream.config.connection == "local" && stream.config.enabled && stream.worker &&
@@ -620,6 +623,7 @@ void drawConfiguredCameras(App& app) {
                     "Enable this camera and stop recordings before testing profiles."));
             }
 
+            }
             ImGui::EndCombo();
         }
         if (openQualityProfileTest) {
@@ -689,7 +693,7 @@ void drawConfiguredCameras(App& app) {
                 if (ImGui::Selectable(connectionLabel(mode), selected) && !selected)
                     saveRemote(mode, std::string(stream.config.remoteQuality), stream.config.remoteAudio);
             }
-            if (stream.config.connection == "auto" && stream.config.enabled) {
+            if (advanced && stream.config.connection == "auto" && stream.config.enabled) {
                 ImGui::Separator();
                 if (ImGui::Selectable(i18n::spanish ? "Probar retorno a LAN" : "Test Auto return", false))
                     app.testAutoReturn(stream);
@@ -916,18 +920,37 @@ static void drawTransportFacts(App& app){
     }
     ImGui::EndTable();
 }
+static void leaveCameraTests(App& app) {
+    if (!cameraTestsMode) return;
+    cameraTestsMode=false;
+    relaycheck::check().clear(false);
+    if (!remote::grid.owns) remote::close(false);
+    for (auto& stream : app.streams()) {
+        if (stream->qualityProfileTest.open) cancelQualityProfileTest(app,*stream);
+    }
+}
+void requestCameraManagement(App& app) {
+    leaveCameraTests(app);
+    app.setScreen(Screen::Cameras);
+}
+void requestCameraTests(App& app) {
+    cameraTestsMode=true;
+    app.setScreen(Screen::Cameras);
+}
+bool cameraTestsOpen() { return cameraTestsMode; }
 void drawCamerasView(App& app) {
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16, 14));
     ImGui::BeginChild("##camerasroot", ImVec2(0, 0), ImGuiChildFlags_None);
 
     ImGui::PushFont(nullptr, ImGui::GetStyle().FontSizeBase * 1.35f);
-    ImGui::TextUnformatted(i18n::tr("Cameras"));
+    ImGui::TextUnformatted(cameraTestsMode ? (i18n::spanish ? "Pruebas avanzadas" : "Advanced tests") : i18n::tr("Cameras"));
     ImGui::PopFont();
 
     ImGui::SameLine();
     ImGui::Dummy(ImVec2(16, 0));
     ImGui::SameLine();
 
+    if (!cameraTestsMode) {
     ImGui::BeginDisabled(app.devicesBusy());
     if (ImGui::Button(i18n::tr("Refresh from account"))) {
         app.refreshDevices();
@@ -939,8 +962,14 @@ void drawCamerasView(App& app) {
         app.setScreen(Screen::Grid);
     }
 
+    } else {
+        if (ImGui::Button(i18n::spanish ? "Volver a camaras" : "Back to cameras")) leaveCameraTests(app);
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s",i18n::spanish ? "Solo para diagnostico y desarrollo." : "Diagnostics and development only.");
+    }
     ImGui::Dummy(ImVec2(0, 10));
 
+    if (cameraTestsMode) {
     ImGui::BeginDisabled(app.sdPlayer().running());
     bool native=SdPlayer::nativeChoice.load();
     if(ImGui::Checkbox(i18n::spanish?"microSD dual nativa (experimental, canales 0/10)":"Native dual microSD (experimental, channels 0/10)",&native))
@@ -949,18 +978,25 @@ void drawCamerasView(App& app) {
     relaycheck::check().panel(app);
     drawTransportFacts(app);
     remote::panel(app);
-    drawConfiguredCameras(app);
+    }
+    drawConfiguredCameras(app,cameraTestsMode);
     ImGui::Dummy(ImVec2(0, 16));
-    drawDiscoveredDevices(app);
+    if (!cameraTestsMode) drawDiscoveredDevices(app);
 
-    ImGui::Dummy(ImVec2(0, 16));
-    ImGui::TextDisabled("%s",i18n::spanish?"Online CS2: video, audio, PTZ, voz, grabacion MKV y microSD experimental (lente principal).":"Online CS2: video, audio, PTZ, talk, MKV recording and experimental primary-lens SD.");
+
 
     ImGui::EndChild();
     ImGui::PopStyleVar();
 }
 
-void maintainCloudPreview(App& app){remote::maintain(app);if(app.screen()!=Screen::Cameras)relaycheck::check().clear(false);}
+void maintainCloudPreview(App& app) {
+    if (app.screen()!=Screen::Cameras) leaveCameraTests(app);
+    remote::maintain(app);
+    if (!cameraTestsMode) {
+        relaycheck::check().clear(false);
+        if (!remote::grid.owns && app.screen()==Screen::Cameras) remote::close(false);
+    }
+}
 bool drawCloudTile(App& app, CameraStream& s,bool live,float w,float h){return remote::tile(app,s,live,w,h);}
 void closeCloudPreview(bool wait) { relaycheck::check().clear(wait);remote::close(wait); }
 } // namespace xv
